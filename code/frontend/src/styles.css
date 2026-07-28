@@ -109,6 +109,27 @@ details.sources summary { cursor: pointer; color: var(--accent); }
 .src { border-left: 2px solid var(--border-strong); padding: .35rem .6rem; margin-top: .45rem; }
 .src .score { font-family: var(--font-mono); color: var(--c-gold); font-size: .76rem; }
 
+/* Which documents grounded an answer — chunk scores rolled up per document, so
+   the reviewer reads "the 2026 rate sheet" rather than "chunk 3". */
+.docs { margin-top: .55rem; display: flex; flex-direction: column; gap: .3rem; }
+.doc { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; font-size: .8rem;
+       background: var(--surface-inset); border: 1px solid var(--border);
+       border-radius: var(--r-sm); padding: .35rem .6rem; }
+.doc-score { font-family: var(--font-mono); color: var(--c-gold); font-size: .75rem; }
+.doc-title { font-weight: 600; }
+.doc-src { font-family: var(--font-mono); font-size: .7rem; color: var(--text-faint); margin-left: auto; }
+
+/* Retrieval found nothing above the floor. This has to look different from an
+   answer, because it is not one. */
+.msg.bot-empty { border-color: var(--c-gold); background: rgba(228,192,46,.06); }
+.nothing { font-size: .84rem; line-height: 1.5; margin-bottom: .6rem; padding-bottom: .55rem;
+           border-bottom: 1px dashed var(--border-strong); color: var(--text-muted); }
+.nothing strong { color: var(--c-gold); }
+.nothing b { font-family: var(--font-mono); color: var(--text); }
+
+.hist-tag { display: inline-block; margin-left: .5rem; font-size: .66rem; font-weight: 700;
+            text-transform: uppercase; letter-spacing: .05em; opacity: .65; vertical-align: middle; }
+
 table { width: 100%; border-collapse: collapse; font-size: .85rem; }
 th { text-align: left; font-size: .68rem; text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
 td { padding: .5rem .6rem; border-bottom: 1px solid var(--border); vertical-align: top; }
