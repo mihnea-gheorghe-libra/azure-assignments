@@ -64,9 +64,10 @@ export default function Knowledge() {
               <option value="sentence">sentence — N per chunk</option>
               <option value="dynamic">dynamic — structure aware</option>
               <option value="semantic">semantic — meaning aware</option>
+              <option value="heading">heading — follows the document's own structure</option>
             </select>
           </div>
-          {(strategy === 'static' || strategy === 'dynamic') && (<>
+          {(strategy === 'static' || strategy === 'dynamic' || strategy === 'heading') && (<>
             <div><label>Chunk size</label><input type="number" value={size} onChange={(e) => setSize(e.target.value)} /></div>
             <div><label>Overlap</label><input type="number" value={overlap} onChange={(e) => setOverlap(e.target.value)} /></div>
           </>)}
