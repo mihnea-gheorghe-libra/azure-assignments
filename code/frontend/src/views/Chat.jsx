@@ -62,10 +62,12 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
   const [historyTurns, setHistoryTurns] = useState(2)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
-  const [speaking, setSpeaking] = useState(null)     // index of the message being spoken
+  const [speaking, setSpeaking] = useState(null)     // index whose audio is playing
+  const [synthesizing, setSynthesizing] = useState(null)  // index waiting on Azure
   const [speechError, setSpeechError] = useState(null)
   const endRef = useRef(null)
   const audioRef = useRef(null)
+  const speechRun = useRef(0)                        // invalidates in-flight synthesis
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, busy])
 
@@ -74,7 +76,15 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
   // resource already includes Speech, so this usually needs no extra credential
   // — and when it does, the 503 says exactly which one is missing. We surface
   // that message rather than leaving a button that silently does nothing.
+  //
+  // Synthesis is not instant: a full answer takes several seconds (longer on the
+  // first call of a session). That gap is why `speechRun` exists. Nothing here
+  // can cancel an HTTP request already in flight, so instead every call stamps a
+  // ticket, and a response whose ticket is stale is thrown away rather than
+  // played. Without it, pressing stop during the wait left the request running
+  // and the audio started anyway, seconds after being cancelled.
   function stopSpeech() {
+    speechRun.current += 1                           // invalidate anything in flight
     const audio = audioRef.current
     if (audio) {
       audio.pause()
@@ -82,25 +92,34 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
       audioRef.current = null
     }
     setSpeaking(null)
+    setSynthesizing(null)
   }
 
   useEffect(() => stopSpeech, [])                    // never leave audio playing on unmount
 
   async function speak(index, text) {
-    if (speaking === index) { stopSpeech(); return }  // same button again = stop
+    // Same button again — while waiting or while playing — means stop.
+    if (speaking === index || synthesizing === index) { stopSpeech(); return }
     stopSpeech()
+    const ticket = speechRun.current
     setSpeechError(null)
-    setSpeaking(index)
+    setSynthesizing(index)
     try {
       const blob = await api.speak({ text })
+      if (ticket !== speechRun.current) return       // cancelled while we waited
       const url = URL.createObjectURL(blob)
       const audio = new Audio(url)
       audioRef.current = audio
       audio.onended = () => { URL.revokeObjectURL(url); audioRef.current = null; setSpeaking(null) }
       audio.onerror = () => { setSpeechError('The browser could not play the returned audio.'); stopSpeech() }
       await audio.play()
+      if (ticket !== speechRun.current) return       // stopped between play() and here
+      setSynthesizing(null)
+      setSpeaking(index)
     } catch (e) {
+      if (ticket !== speechRun.current) return       // a cancelled request is not an error
       setSpeechError(e.message)
+      setSynthesizing(null)
       setSpeaking(null)
     }
   }
@@ -289,8 +308,13 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
                 )}
                 <button className="btn btn-outline btn-sm speak-btn"
                         onClick={() => speak(i, d.answer)}
-                        title="Read this answer aloud with Azure AI Speech">
-                  {speaking === i ? '■ stop' : '▶ listen'}
+                        title={synthesizing === i
+                          ? 'Azure is generating the audio — click to cancel'
+                          : speaking === i ? 'Stop playback'
+                          : 'Read this answer aloud with Azure AI Speech'}>
+                  {synthesizing === i
+                    ? <><span className="spin" /> synthesizing…</>
+                    : speaking === i ? '■ stop' : '▶ listen'}
                 </button>
               </div>
 
