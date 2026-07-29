@@ -94,9 +94,7 @@ def synthesize(text: str, voice: str | None = None) -> bytes:
         timeout=30.0,
     )
     if response.status_code != 200:
-        raise SpeechUnavailable(
-            f"Speech synthesis failed: HTTP {response.status_code} — {response.text[:300]}"
-        )
+        raise SpeechUnavailable(_explain(response.status_code, response.text, region, "synthesis"))
     return response.content
 
 
@@ -121,9 +119,7 @@ def transcribe(audio: bytes, content_type: str = "audio/wav", language: str | No
         timeout=60.0,
     )
     if response.status_code != 200:
-        raise SpeechUnavailable(
-            f"Speech recognition failed: HTTP {response.status_code} — {response.text[:300]}"
-        )
+        raise SpeechUnavailable(_explain(response.status_code, response.text, region, "recognition"))
 
     data = response.json()
     best = (data.get("NBest") or [{}])[0]
@@ -134,6 +130,30 @@ def transcribe(audio: bytes, content_type: str = "audio/wav", language: str | No
         "duration_seconds": round(data.get("Duration", 0) / 10_000_000, 2),
         "language": language,
     }
+
+
+def _explain(status: int, body: str, region: str, what: str) -> str:
+    """Turn a Speech HTTP failure into something actionable.
+
+    A 401 here arrives with an *empty body*, which is the least helpful thing a
+    401 can do. The overwhelmingly common cause is not a bad key but the wrong
+    region: the Speech hostname is regional, so a perfectly valid key aimed at
+    `<wrong-region>.tts.speech.microsoft.com` is rejected exactly like a fake
+    one. Saying so turns a dead end into a one-line fix.
+    """
+    detail = (body or "").strip()[:300]
+    if status == 401:
+        return (
+            f"Speech {what} failed: HTTP 401 from region '{region}'"
+            f"{f' — {detail}' if detail else ' (empty response body)'}. "
+            f"The usual cause is a region mismatch rather than a bad key: the Speech "
+            f"endpoint is per-region, so a valid key sent to the wrong region is refused. "
+            f"Check the resource's real region with "
+            f"`az cognitiveservices account list -o table` and set AZURE_SPEECH_REGION "
+            f"(or AZURE_LOCATION) to match. If the region is right, the key is wrong or "
+            f"key access is disabled on the resource."
+        )
+    return f"Speech {what} failed: HTTP {status} — {detail or '(empty response body)'}"
 
 
 def _escape(text: str) -> str:

@@ -21,6 +21,10 @@ class Settings(BaseSettings):
 
     # --- retrieval / generation defaults ------------------------------------
     top_k: int = 4
+    # Cosine floor below which a hit is treated as "nothing found" rather than
+    # passed to the model as context. Tuned against data/questions.md — see
+    # NOTES.md for the score distribution the number comes from.
+    retrieval_min_score: float = 0.45
     llm_temperature: float = 0.2
     llm_max_tokens: int = 2500   # reasoning models spend part of this budget thinking
 

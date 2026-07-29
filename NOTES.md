@@ -174,8 +174,67 @@ The course console's Chat screen, rebuilt into a conversational surface
   and a badge if superseded.
 - **Refusals are drawn differently** from answers: gold border, and a banner naming the
   best rejected score and the floor it fell under.
+- **Answers can be spoken.** Every reply has a *listen* button that posts the answer to
+  `/tools/speak` and plays the WAV Azure AI Speech returns. See *A fifth voice, and an
+  actual one* below.
 - The persona selector, RAG toggle, local/Foundry lane and token counts were already
   there and were kept.
+
+---
+
+## A fifth voice, and an actual one
+
+### `noir` — a fifth persona, with its instructions living in Foundry
+
+The four course personas vary tone within a narrow band. `noir.json` pushes the
+behaviour-is-data claim harder: **Libra Noir** is a 1940s private investigator who
+treats every deposit question as a case file. It is the same pipeline, the same
+retrieval and the same corpus — only the JSON differs.
+
+The style rules are where the interesting constraint sits. A voice this strong is
+exactly the voice that would round 2.56% to "a number that hurt", so the rules separate
+the two explicitly: *atmosphere is free, numbers are evidence*, each answer must open by
+naming the case and **close with the answer stated straight, no metaphor**, so the
+customer cannot misread the fiction as the fact. Asked what breaking a 12-month RON
+deposit after seven months costs, it returns the file in character and still lands on
+40% of the contracted rate, 2.56% p.a., the 75 RON fee, the Premium waiver and the
+pre-2026 exemption — with citations.
+
+It is deployed to the **Foundry Agent Service**, so its instructions live in Azure
+rather than only on disk:
+
+```bash
+curl -X POST http://localhost:7799/agents/noir/deploy   # -> asst_TSf3Kc4aDFzh3yN4BIrNH7mJ
+```
+
+`/agents` then reports `noir` as `runs_on: both`, and `/ask` with
+`"agent_mode": "foundry"` returns `agent.mode: "foundry"`, `provider:
+azure-foundry-agent` and `system_prompt: "(stored in Foundry with the agent
+definition)"` — the honest answer, because at that point this process no longer holds
+the instructions. Deploying publishes to both Foundry surfaces (`/assistants`, which
+executes, and `/agents`, which the portal lists), so the agent is visible in the portal
+as well as runnable from here.
+
+### Text to speech, and the region that costs an afternoon
+
+Read-aloud uses the existing `/tools/speak` (Azure AI Speech over plain REST). A Foundry
+*AIServices* resource is multi-service, so the chat key already covers Speech and no new
+credential was needed.
+
+What was needed was the right **region**, and this is worth writing down because the
+failure is silent and misleading. `AZURE_LOCATION` defaults to `swedencentral` in
+`config.py`; the `ai-academy-foundry` resource is actually in **francecentral**. The
+Speech hostname is regional, so a perfectly valid key aimed at
+`swedencentral.tts.speech.microsoft.com` comes back **HTTP 401 with an empty body** —
+indistinguishable, from the outside, from a bad key. Two hours are available to be lost
+here.
+
+The fix is one line in `.env` (`AZURE_SPEECH_REGION=francecentral`). The lasting fix is
+in `app/services/speech.py`: a 401 now says which region was used and that a region
+mismatch, not a bad key, is the usual cause — the same principle as the relevance floor,
+that a failure should explain itself rather than merely occur.
+
+> Confirm the region rather than assuming it: `az cognitiveservices account list -o table`.
 
 ---
 

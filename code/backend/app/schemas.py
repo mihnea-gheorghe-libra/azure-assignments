@@ -52,6 +52,11 @@ class IngestRequest(ChunkRequest):
     }]}}
 
     source: Optional[str] = Field(None, description="Label stored with every chunk (e.g. 'cards-faq')")
+    metadata: Optional[dict] = Field(
+        None,
+        description="Document header stored on every chunk — title, product, audience, "
+                    "effective, version, status. What is not stored cannot be filtered on.",
+    )
 
 
 class IngestResponse(BaseModel):
@@ -62,6 +67,12 @@ class IngestResponse(BaseModel):
     embedding_model: dict
     point_ids: list[str]
     chunks: list[ChunkInfo]
+    metadata_stored: dict = Field(
+        default_factory=dict, description="What actually landed in the payload"
+    )
+    replaced: bool = Field(
+        False, description="True when these chunk ids already existed — a re-ingest, not a duplicate"
+    )
 
 
 # --- retrieval ----------------------------------------------------------------
@@ -73,6 +84,21 @@ class SearchRequest(BaseModel):
 
     query: str = Field(..., min_length=1)
     top_k: Optional[int] = Field(None, ge=1, le=50)
+    min_score: Optional[float] = Field(
+        None, ge=0, le=1,
+        description="Cosine floor. Hits below it are reported as rejected, not returned. "
+                    "Defaults to RETRIEVAL_MIN_SCORE.",
+    )
+    filters: Optional[dict] = Field(
+        None,
+        description="Exact-match payload filters, e.g. {\"product\": \"savings\"}. "
+                    "A list value matches any of its entries.",
+    )
+    include_superseded: bool = Field(
+        False,
+        description="Superseded documents are excluded by default — the 2025 rate sheet "
+                    "should not compete with the 2026 one. Set true to search history.",
+    )
 
 
 class SearchHit(BaseModel):
@@ -82,6 +108,29 @@ class SearchHit(BaseModel):
     strategy: Optional[str] = None
     source: Optional[str] = None
     id: str
+    title: Optional[str] = None
+    product: Optional[str] = None
+    effective: Optional[str] = None
+    version: Optional[int] = None
+    status: Optional[str] = None
+
+
+class RetrievalReport(BaseModel):
+    """What retrieval did, including what it threw away.
+
+    Without this the caller cannot distinguish "no documents matched" from
+    "documents matched but all of them were weak", and those need different
+    words in front of a user.
+    """
+    min_score: float
+    rejected_count: int = Field(description="Hits found but dropped for scoring below the floor")
+    best_rejected_score: Optional[float] = Field(
+        None, description="The best score that still was not good enough"
+    )
+    filter_applied: bool
+    nothing_relevant: bool = Field(
+        description="True when the floor left no hits at all — say so instead of answering"
+    )
 
 
 class SearchResponse(BaseModel):
@@ -90,6 +139,7 @@ class SearchResponse(BaseModel):
     embedding_model: dict
     query_embedding_preview: list[float]
     hits: list[SearchHit]
+    retrieval: RetrievalReport
 
 
 # --- generation ---------------------------------------------------------------
@@ -105,6 +155,9 @@ class AskRequest(BaseModel):
     use_rag: bool = Field(True, description="false = plain LLM; true = retrieve then augment")
     top_k: Optional[int] = Field(None, ge=1, le=50)
     temperature: Optional[float] = Field(None, ge=0, le=2)
+    min_score: Optional[float] = Field(None, ge=0, le=1, description="See /search")
+    filters: Optional[dict] = Field(None, description="See /search")
+    include_superseded: bool = Field(False, description="See /search")
     agent: Optional[str] = Field(
         None,
         description="Persona name from app/agents/personas/ — try 'default', 'lyrical', "
@@ -129,7 +182,10 @@ class AgentInfo(BaseModel):
     name: str
     display_name: str
     description: str
-    mode: str = Field(description="Where this run executed: local or foundry")
+    mode: str = Field(
+        description="Where this run executed: local, foundry, or 'none' when the "
+                    "pipeline refused before any agent was invoked"
+    )
     temperature: Optional[float] = None
     style_rules: list[str] = Field(default_factory=list)
 
@@ -244,6 +300,9 @@ class AskResponse(BaseModel):
     prompt_sent: str = Field(description="The exact user prompt sent to the model — compare with/without RAG")
     retrieved: list[SearchHit] = Field(default_factory=list)
     usage: Optional[Usage] = None
+    retrieval: Optional[RetrievalReport] = Field(
+        None, description="Present when use_rag is true — what retrieval kept and dropped"
+    )
 
 
 # --- tools / services ---------------------------------------------------------
@@ -378,12 +437,24 @@ class TranscribeResponse(BaseModel):
 
 
 # --- ops ----------------------------------------------------------------------
+class SourceInfo(BaseModel):
+    source: str
+    chunks: int
+    title: Optional[str] = None
+    product: Optional[str] = None
+    status: Optional[str] = None
+    effective: Optional[str] = None
+
+
 class CollectionInfo(BaseModel):
     exists: bool
     name: str
     points_count: int
     vector_dimension: Optional[int] = None
     distance: Optional[str] = None
+    sources: list[SourceInfo] = Field(
+        default_factory=list, description="Which documents are loaded, and how many chunks each has"
+    )
 
 
 class Health(BaseModel):
@@ -395,5 +466,3 @@ class Health(BaseModel):
     agents: dict = Field(default_factory=dict)
     speech: dict = Field(default_factory=dict)
     search: dict = Field(default_factory=dict)
-    agents: dict = Field(default_factory=dict)
-    speech: dict = Field(default_factory=dict)

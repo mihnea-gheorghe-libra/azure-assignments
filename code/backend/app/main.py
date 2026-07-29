@@ -18,8 +18,8 @@ from .llm import get_llm
 from .schemas import (
     AgentInfo, AgentListResponse, AskRequest, AskResponse, AzureDeployment, AzureDeployments,
     AzureStatus, ChunkInfo, ChunkRequest, ChunkResponse, CollectionInfo, FoundryAvailability,
-    Health, HostedAgent, IngestRequest, IngestResponse, PersonaSummary, ScrapeRequest,
-    ScrapeResponse, SearchHit, SearchRequest, SearchResponse, SpeakRequest,
+    Health, HostedAgent, IngestRequest, IngestResponse, PersonaSummary, RetrievalReport,
+    ScrapeRequest, ScrapeResponse, SearchHit, SearchRequest, SearchResponse, SpeakRequest,
     TranscribeResponse, Usage, WebSearchHit, WebSearchRequest, WebSearchResponse,
     FactCheckRequest, FactCheckResponse, FactCheckSource, FactCheckVerdict,
     AzureSearchQueryRequest, AzureSearchSyncRequest,
@@ -270,11 +270,16 @@ def ingest(req: IngestRequest) -> IngestResponse:
         store.ensure_collection(dim)
     except DimensionMismatch as e:
         raise HTTPException(status_code=409, detail=str(e))
-    ids = store.upsert(pieces, vectors, p["strategy"], req.source)
+    # Was this document already in the collection? Ask before writing, because
+    # after the upsert the answer is always "yes" — with stable ids a re-ingest
+    # replaces in place and leaves no trace that it happened.
+    existing = store.count_source(req.source or "adhoc")
+    ids = store.upsert(pieces, vectors, p["strategy"], req.source, req.metadata)
     return IngestResponse(
         strategy=p["strategy"], count=len(pieces), vector_dimension=dim,
         embedding_preview=[round(x, 5) for x in vectors[0][:8]],
         embedding_model=_embedder().describe(), point_ids=ids, chunks=_chunk_infos(pieces),
+        metadata_stored=store.stored_metadata(req.metadata), replaced=existing > 0,
     )
 
 
@@ -295,17 +300,36 @@ def collection_reset() -> dict:
 @app.post("/search", response_model=SearchResponse, tags=["3 · retrieval"])
 def search(req: SearchRequest) -> SearchResponse:
     """Embed the query, return the nearest chunks with their cosine similarity
-    scores — retrieval with the curtain open."""
+    scores — retrieval with the curtain open.
+
+    Two things happen here that plain nearest-neighbour search does not do.
+    Superseded documents are excluded unless asked for, so last year's rate
+    sheet stops competing with this year's; and hits below `min_score` are
+    reported as rejected rather than returned, so "found nothing" is a state
+    the caller can actually observe.
+    """
     _require_qdrant()
     if not store.info()["exists"]:
         raise HTTPException(status_code=404, detail="Collection is empty — POST /ingest first.")
     top_k = req.top_k or settings.top_k
     qvec = _embed([req.query])[0]
-    hits = store.search(qvec, top_k)
+    result = store.search(qvec, top_k, min_score=req.min_score, filters=req.filters,
+                          include_superseded=req.include_superseded)
     return SearchResponse(
         query=req.query, top_k=top_k, embedding_model=_embedder().describe(),
         query_embedding_preview=[round(x, 5) for x in qvec[:8]],
-        hits=[SearchHit(**h) for h in hits],
+        hits=[SearchHit(**h) for h in result["hits"]],
+        retrieval=_retrieval_report(result),
+    )
+
+
+def _retrieval_report(result: dict) -> RetrievalReport:
+    return RetrievalReport(
+        min_score=result["min_score"],
+        rejected_count=result["rejected_count"],
+        best_rejected_score=result["best_rejected_score"],
+        filter_applied=result["filter_applied"],
+        nothing_relevant=not result["hits"],
     )
 
 
@@ -342,7 +366,8 @@ def ask(req: AskRequest) -> AskResponse:
         if not hosted_only:
             raise HTTPException(status_code=404, detail=str(e))
 
-    # ---- retrieval (unchanged behaviour, now feeding the agent) -------------
+    # ---- retrieval, now filtered and floored --------------------------------
+    report = None
     if req.use_rag:
         _require_qdrant()
         if not store.info()["exists"]:
@@ -351,9 +376,18 @@ def ask(req: AskRequest) -> AskResponse:
                                        "or set use_rag=false for a plain LLM answer.")
         top_k = req.top_k or settings.top_k
         qvec = _embed([req.question])[0]
-        retrieved = [SearchHit(**h) for h in store.search(qvec, top_k)]
+        result = store.search(qvec, top_k, min_score=req.min_score, filters=req.filters,
+                              include_superseded=req.include_superseded)
+        retrieved = [SearchHit(**h) for h in result["hits"]]
+        report = _retrieval_report(result)
 
     chunks = [h.model_dump() for h in retrieved]
+
+    # Nothing cleared the floor. Answering anyway is how a weak hit becomes a
+    # confident wrong answer, so refuse here instead of paying for a model call
+    # and hoping the persona catches it.
+    if req.use_rag and not chunks:
+        return _nothing_relevant(req, persona, hosted_only, report)
     mode = mode_requested
 
     # ---- run the agent ------------------------------------------------------
@@ -404,6 +438,50 @@ def ask(req: AskRequest) -> AskResponse:
         prompt_sent=reply.prompt_sent,
         retrieved=retrieved,
         usage=Usage(prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens),
+        retrieval=report,
+    )
+
+
+def _nothing_relevant(req: AskRequest, persona, hosted_only: dict | None,
+                      report: RetrievalReport) -> AskResponse:
+    """The answer when retrieval came back empty after the floor was applied.
+
+    Written here rather than asked of the model on purpose. There is nothing to
+    ground an answer in, so a model call could only produce something ungrounded
+    — which is the exact failure the floor exists to prevent. It also costs
+    nothing and cannot be talked out of refusing.
+    """
+    best = report.best_rejected_score
+    if report.rejected_count:
+        detail = (f"The closest passage scored {best}, below the {report.min_score} "
+                  f"relevance floor, so I am not treating it as an answer.")
+    else:
+        detail = "No passage matched the question at all."
+    name = persona.display_name if persona is not None else (
+        hosted_only or {}).get("name", "Libra Assist")
+    # Neither lane ran, so neither may be reported. Saying "local" here — as this
+    # did — claims a run that never happened, and in foundry mode names the wrong
+    # lane entirely. The requested lane goes in the description instead, where it
+    # is context rather than a claim about what executed.
+    requested = (req.agent_mode or settings.agent_mode).lower()
+    return AskResponse(
+        answer=(
+            "I could not find anything in the knowledge base that answers this. "
+            f"{detail} Rather than guess, I would rather tell you it is not covered — "
+            "you may be asking about a product outside this knowledge base."
+        ),
+        augmented=True,
+        provider=settings.llm_provider,
+        model="(no model call — retrieval found nothing)",
+        agent=AgentInfo(name=getattr(persona, "name", name), display_name=name,
+                        description=("Refused before generation: nothing cleared the relevance "
+                                     f"floor, so the {requested} agent was never invoked."),
+                        mode="none"),
+        system_prompt="(not sent)",
+        prompt_sent="(not sent — retrieval returned no usable passages)",
+        retrieved=[],
+        usage=Usage(prompt_tokens=0, completion_tokens=0),
+        retrieval=report,
     )
 
 
