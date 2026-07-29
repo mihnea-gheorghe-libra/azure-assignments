@@ -52,11 +52,6 @@ class IngestRequest(ChunkRequest):
     }]}}
 
     source: Optional[str] = Field(None, description="Label stored with every chunk (e.g. 'cards-faq')")
-    metadata: Optional[dict] = Field(
-        None,
-        description="Document header stored on every chunk — title, product, audience, "
-                    "effective, version, status. What is not stored cannot be filtered on.",
-    )
 
 
 class IngestResponse(BaseModel):
@@ -67,12 +62,6 @@ class IngestResponse(BaseModel):
     embedding_model: dict
     point_ids: list[str]
     chunks: list[ChunkInfo]
-    metadata_stored: dict = Field(
-        default_factory=dict, description="What actually landed in the payload"
-    )
-    replaced: bool = Field(
-        False, description="True when these chunk ids already existed — a re-ingest, not a duplicate"
-    )
 
 
 # --- retrieval ----------------------------------------------------------------
@@ -84,21 +73,6 @@ class SearchRequest(BaseModel):
 
     query: str = Field(..., min_length=1)
     top_k: Optional[int] = Field(None, ge=1, le=50)
-    min_score: Optional[float] = Field(
-        None, ge=0, le=1,
-        description="Cosine floor. Hits below it are reported as rejected, not returned. "
-                    "Defaults to RETRIEVAL_MIN_SCORE.",
-    )
-    filters: Optional[dict] = Field(
-        None,
-        description="Exact-match payload filters, e.g. {\"product\": \"savings\"}. "
-                    "A list value matches any of its entries.",
-    )
-    include_superseded: bool = Field(
-        False,
-        description="Superseded documents are excluded by default — the 2025 rate sheet "
-                    "should not compete with the 2026 one. Set true to search history.",
-    )
 
 
 class SearchHit(BaseModel):
@@ -108,29 +82,6 @@ class SearchHit(BaseModel):
     strategy: Optional[str] = None
     source: Optional[str] = None
     id: str
-    title: Optional[str] = None
-    product: Optional[str] = None
-    effective: Optional[str] = None
-    version: Optional[int] = None
-    status: Optional[str] = None
-
-
-class RetrievalReport(BaseModel):
-    """What retrieval did, including what it threw away.
-
-    Without this the caller cannot distinguish "no documents matched" from
-    "documents matched but all of them were weak", and those need different
-    words in front of a user.
-    """
-    min_score: float
-    rejected_count: int = Field(description="Hits found but dropped for scoring below the floor")
-    best_rejected_score: Optional[float] = Field(
-        None, description="The best score that still was not good enough"
-    )
-    filter_applied: bool
-    nothing_relevant: bool = Field(
-        description="True when the floor left no hits at all — say so instead of answering"
-    )
 
 
 class SearchResponse(BaseModel):
@@ -139,7 +90,6 @@ class SearchResponse(BaseModel):
     embedding_model: dict
     query_embedding_preview: list[float]
     hits: list[SearchHit]
-    retrieval: RetrievalReport
 
 
 # --- generation ---------------------------------------------------------------
@@ -155,9 +105,6 @@ class AskRequest(BaseModel):
     use_rag: bool = Field(True, description="false = plain LLM; true = retrieve then augment")
     top_k: Optional[int] = Field(None, ge=1, le=50)
     temperature: Optional[float] = Field(None, ge=0, le=2)
-    min_score: Optional[float] = Field(None, ge=0, le=1, description="See /search")
-    filters: Optional[dict] = Field(None, description="See /search")
-    include_superseded: bool = Field(False, description="See /search")
     agent: Optional[str] = Field(
         None,
         description="Persona name from app/agents/personas/ — try 'default', 'lyrical', "
@@ -165,6 +112,16 @@ class AskRequest(BaseModel):
     )
     agent_mode: Optional[Literal["local", "foundry"]] = Field(
         None, description="local = the loop runs here; foundry = the hosted Agent Service"
+    )
+    fact_check: bool = Field(
+        False,
+        description="After answering, verify the answer against the open web and attach a "
+                    "verdict. A second capability, toggled at runtime exactly like use_rag.",
+    )
+    fact_check_urls: list[str] = Field(
+        default_factory=list,
+        description="Check against these pages instead of searching — deterministic, and "
+                    "immune to search rate limits during a demo.",
     )
 
 
@@ -265,9 +222,21 @@ class Usage(BaseModel):
     completion_tokens: Optional[int] = None
 
 
+class FactCheckVerdict(BaseModel):
+    verdict: str
+    confidence: str
+    reasoning: str
+    evidence_from: str
+    sources: list[FactCheckSource] = Field(default_factory=list)
+    error: Optional[str] = None
+
+
 class AskResponse(BaseModel):
     answer: str
     augmented: bool
+    fact_check: Optional[FactCheckVerdict] = Field(
+        None, description="Present when fact_check was requested"
+    )
     provider: str
     model: str
     agent: Optional[AgentInfo] = Field(None, description="Which persona shaped this answer")
@@ -275,9 +244,6 @@ class AskResponse(BaseModel):
     prompt_sent: str = Field(description="The exact user prompt sent to the model — compare with/without RAG")
     retrieved: list[SearchHit] = Field(default_factory=list)
     usage: Optional[Usage] = None
-    retrieval: Optional[RetrievalReport] = Field(
-        None, description="Present when use_rag is true — what retrieval kept and dropped"
-    )
 
 
 # --- tools / services ---------------------------------------------------------
@@ -301,6 +267,99 @@ class ScrapeResponse(BaseModel):
     stats: dict
 
 
+class WebSearchRequest(BaseModel):
+    model_config = {"json_schema_extra": {"examples": [{
+        "query": "Azure AI Foundry agent service pricing",
+        "max_results": 5,
+    }]}}
+
+    query: str = Field(..., min_length=1)
+    max_results: Optional[int] = Field(None, ge=1, le=15)
+
+
+class WebSearchHit(BaseModel):
+    rank: int
+    title: str
+    url: str
+    snippet: str
+
+
+class WebSearchResponse(BaseModel):
+    query: str
+    provider: str = Field(description="Which engine answered, and whether it is managed")
+    count: int
+    results: list[WebSearchHit]
+    note: Optional[str] = None
+
+
+class FactCheckRequest(BaseModel):
+    model_config = {"json_schema_extra": {"examples": [{
+        "claim": "Azure AI Foundry Agent Service supports tool calling.",
+        "pages": 3,
+    }]}}
+
+    claim: str = Field(..., min_length=1, description="The statement to verify")
+    pages: Optional[int] = Field(None, ge=1, le=5, description="How many results to read in full")
+    urls: list[str] = Field(
+        default_factory=list,
+        description="Check against these pages instead of searching. Use this when you want "
+                    "a deterministic result — a demo that cannot be broken by a rate limit.",
+    )
+
+
+class FactCheckSource(BaseModel):
+    rank: int
+    title: str
+    url: str
+    chars_read: int
+    used: bool = Field(description="Whether the page could actually be read")
+
+
+class FactCheckResponse(BaseModel):
+    claim: str
+    evidence_from: str = Field(description="search provider, or 'supplied urls'")
+    verdict: str = Field(description="supported · contradicted · unclear")
+    confidence: str
+    reasoning: str
+    sources: list[FactCheckSource]
+    prompt_sent: str
+    usage: Optional[Usage] = None
+
+
+class AzureSearchSyncRequest(ChunkRequest):
+    """Same request shape as /ingest — only the destination differs."""
+
+    model_config = {"json_schema_extra": {"examples": [{
+        "text": "Libra Bank blocks a card after three failed PIN attempts. "
+                "Mortgage early repayment is free in the variable-rate period; "
+                "the fixed-rate period costs one percent.",
+        "strategy": "dynamic",
+        "source": "retail-faq",
+    }]}}
+
+    source: str = Field("adhoc", description="Stored on every document, and filterable")
+    allowed_groups: list[str] = Field(
+        default_factory=lambda: ["all-staff"],
+        description="Who may retrieve these documents — the field security trimming filters on",
+    )
+
+
+class AzureSearchQueryRequest(BaseModel):
+    model_config = {"json_schema_extra": {"examples": [{
+        "query": "my card got frozen",
+        "mode": "hybrid",
+        "top": 3,
+    }]}}
+
+    query: str = Field(..., min_length=1)
+    mode: Literal["keyword", "vector", "hybrid"] = Field(
+        "hybrid", description="keyword = BM25 only · vector = embeddings only · hybrid = both, fused"
+    )
+    top: Optional[int] = Field(None, ge=1, le=20)
+    filter: Optional[str] = Field(None, description="OData filter, e.g. source eq 'retail-faq'")
+    semantic: bool = Field(False, description="Add the semantic reranker (paid tiers only)")
+
+
 class SpeakRequest(BaseModel):
     model_config = {"json_schema_extra": {"examples": [{
         "text": "Your card was blocked after three failed PIN attempts.",
@@ -319,24 +378,12 @@ class TranscribeResponse(BaseModel):
 
 
 # --- ops ----------------------------------------------------------------------
-class SourceInfo(BaseModel):
-    source: str
-    chunks: int
-    title: Optional[str] = None
-    product: Optional[str] = None
-    status: Optional[str] = None
-    effective: Optional[str] = None
-
-
 class CollectionInfo(BaseModel):
     exists: bool
     name: str
     points_count: int
     vector_dimension: Optional[int] = None
     distance: Optional[str] = None
-    sources: list[SourceInfo] = Field(
-        default_factory=list, description="Which documents are loaded, and how many chunks each has"
-    )
 
 
 class Health(BaseModel):
@@ -345,5 +392,8 @@ class Health(BaseModel):
     qdrant_url: str
     llm: dict
     embeddings: dict
+    agents: dict = Field(default_factory=dict)
+    speech: dict = Field(default_factory=dict)
+    search: dict = Field(default_factory=dict)
     agents: dict = Field(default_factory=dict)
     speech: dict = Field(default_factory=dict)

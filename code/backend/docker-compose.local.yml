@@ -1,0 +1,19 @@
+# Local-backend mode, without installing Node.
+#
+# The API must run on the HOST for the identity lane: a container cannot borrow
+# your `az login`. The console can stay in Docker — it only needs its Vite proxy
+# pointed at the host instead of the `api` service.
+#
+#   docker compose down
+#   docker compose up -d qdrant
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-deps console
+#
+# then, on the host, with --host 0.0.0.0 so the container can reach it:
+#
+#   uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 7799
+services:
+  console:
+    environment:
+      VITE_API_TARGET: http://host.docker.internal:7799
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

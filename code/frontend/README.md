@@ -13,40 +13,6 @@ the pipeline, each able to reveal its own raw JSON.
 | **Tools** | The plain web scraper with its warnings; text-to-speech; speech-to-text | `/tools/*` |
 | **Status** | Health, the Azure environment, live model deployments, configuration with secrets masked | `/health`, `/azure`, `/config` |
 
-## The Chat screen — what this project changed
-
-Chat started as an API explorer with a message list. For Libra Assist it had to become
-something a reviewer could actually hold a conversation with, so four things changed.
-
-**Multi-turn, done in the browser.** `/ask` is stateless: it takes one string and keeps
-nothing. So the conversation lives here, and the previous exchanges are folded into the
-next question before it is sent. The selector in the toolbar sets how many — and it is a
-selector rather than a constant because the trade-off is worth seeing. The composed
-string is also what gets embedded for retrieval, so history helps and then starts to
-hurt:
-
-| Sent as the question | What retrieval did |
-|---|---|
-| `and for EUR?` | Nothing above the floor. Best score 0.4395 — the assistant says it found nothing, correctly, because that string means nothing on its own |
-| The same, with one turn of history | Retrieved the 2026 rate sheet and answered 2.25% p.a. |
-
-Push it to four turns and the old text starts to outweigh the question. Two is the
-default for that reason.
-
-**Sources are documents, not chunks.** Chunk scores are rolled up per document, so the
-answer is attributed to *the 2026 rate sheet* rather than to *chunk 3*, with the
-document's effective date beside it and a badge if it is superseded. The individual
-passages are still one click away.
-
-**Failure looks like failure.** When retrieval finds nothing above the relevance floor,
-the reply is drawn differently — gold border, an explicit banner naming the best score
-that was rejected and the floor it fell under, and a note that no model call was made.
-A refusal should not be able to pass for an answer at a glance.
-
-**The dropped count is visible.** When some passages cleared the floor and others did
-not, the meta row says how many were discarded. Retrieval quietly throwing work away is
-exactly the thing worth surfacing.
-
 ## Where an agent can run
 
 The Agents screen answers this with a badge on every row:
