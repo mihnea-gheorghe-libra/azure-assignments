@@ -37,10 +37,13 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: uv sync --frozen --group dev
+        run: uv sync --frozen
 
+      # pytest is pulled in per-run rather than locked: it is the only test-only
+      # dependency, and adding it to uv.lock would mean regenerating the lock
+      # that pins the runtime, for a package the runtime never imports.
       - name: Run tests
-        run: uv run pytest
+        run: uv run --with pytest pytest
 
   frontend:
     name: Frontend build

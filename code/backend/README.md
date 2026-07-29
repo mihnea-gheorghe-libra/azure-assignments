@@ -368,8 +368,7 @@ earlier.
 ## Tests
 
 ```bash
-uv sync --group dev
-uv run pytest
+uv run --with pytest pytest
 ```
 
 142 tests, and they need **no Qdrant, no Azure credential and no network** — which is
