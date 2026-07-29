@@ -7,11 +7,16 @@
     uv run python scripts/evaluate.py --min-score 0.0    # floor off, for comparison
     uv run python scripts/evaluate.py --json out.json    # machine-readable dump
 
-Scoring is **not** automatic and deliberately so. The script records what came
-back — the answer, the sources retrieved, the scores, whether the floor tripped —
-and marks group C automatically, because "did it refuse" is the one verdict that
-can be read off the response rather than judged. Groups A and B are read by a
-human, which is the point of the exercise.
+    # the retrieval improvements, on and off, for a before/after run
+    uv run python scripts/evaluate.py --per-source-limit 2 --hybrid --judge
+    uv run python scripts/evaluate.py --judge            # ...without them
+
+Two ways to score. Without `--judge` the script records what came back and marks
+only group C, because "did it refuse" is the one verdict readable straight off
+the response; groups A and B are then read by a human. With `--judge` every
+answer is graded by a model call against its Expected line, which is less
+trustworthy per question and far more useful across a run — two runs become
+comparable, which is the whole point of changing retrieval and measuring it.
 """
 from __future__ import annotations
 
@@ -88,6 +93,68 @@ def looks_like_refusal(answer: str) -> bool:
     return any(marker in low for marker in REFUSAL_MARKERS)
 
 
+JUDGE_PROMPT = """\
+You are grading one answer from a retrieval-augmented banking assistant. \
+Compare the ANSWER against the EXPECTED answer and return a verdict.
+
+Verdicts:
+  correct   - every fact in EXPECTED that the question asked for is present and right
+  partial   - right as far as it goes, but a fact the question asked for is missing
+  incorrect - contradicts EXPECTED, or invents something not in it
+  refused   - the assistant declined to answer
+
+Judge only against EXPECTED. Extra correct detail is not a fault. Wording, \
+ordering and rounding to the same value are not faults. A missing figure that \
+EXPECTED lists is a fault.
+
+QUESTION:
+{question}
+
+EXPECTED:
+{expected}
+
+ANSWER:
+{answer}
+
+Reply with JSON only, no prose, no code fence:
+{{"verdict": "correct|partial|incorrect|refused", "why": "<one sentence>"}}
+"""
+
+
+def judge(client, q: dict, answer: str, agent: str) -> dict:
+    """Grade one answer with a model call, via the backend's own LLM lane.
+
+    This replaces string-matching a refusal, which got three of fifteen wrong
+    in both directions — it read a correct answer that declined half a question
+    as a refusal, and missed refusals whose phrasing it did not know.
+
+    It is still a machine verdict and still wrong sometimes. The point is that
+    it is *repeatable*: the same run can be compared against the same run after
+    a retrieval change, which a human read-through cannot be.
+    """
+    prompt = JUDGE_PROMPT.format(question=q["question"], expected=q["expected"],
+                                 answer=answer or "(empty)")
+    try:
+        r = client.post("/ask", json={"question": prompt, "use_rag": False,
+                                      "agent": agent, "temperature": 0})
+        r.raise_for_status()
+        raw = (r.json().get("answer") or "").strip()
+    except Exception as e:
+        return {"verdict": "unavailable", "why": f"judge call failed: {e}"}
+
+    match = re.search(r"\{.*\}", raw, re.S)
+    if not match:
+        return {"verdict": "unavailable", "why": f"judge returned no JSON: {raw[:120]}"}
+    try:
+        parsed = json.loads(match.group(0))
+    except json.JSONDecodeError as e:
+        return {"verdict": "unavailable", "why": f"judge JSON was malformed: {e}"}
+    verdict = str(parsed.get("verdict", "")).lower().strip()
+    if verdict not in {"correct", "partial", "incorrect", "refused"}:
+        return {"verdict": "unavailable", "why": f"unknown verdict {verdict!r}"}
+    return {"verdict": verdict, "why": str(parsed.get("why", ""))[:200]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -100,6 +167,16 @@ def main() -> int:
                     help="override the relevance floor (0 disables it)")
     ap.add_argument("--no-filter", action="store_true",
                     help="include superseded documents, as the pipeline did before")
+    ap.add_argument("--per-source-limit", type=int, default=None,
+                    help="cap chunks per document, so a fourth document is not crowded out")
+    ap.add_argument("--hybrid", action="store_true",
+                    help="fuse the vector ranking with a full-text match on amounts and codes")
+    ap.add_argument("--as-of", default=None, metavar="YYYY-MM-DD",
+                    help="keep only documents in force on this date")
+    ap.add_argument("--judge", action="store_true",
+                    help="grade each answer with a model call instead of a string match")
+    ap.add_argument("--judge-agent", default="compliance",
+                    help="persona used for judging (default: compliance — the plainest)")
     ap.add_argument("--json", type=Path, help="write the full results here")
     args = ap.parse_args()
 
@@ -120,9 +197,14 @@ def main() -> int:
 
         for q in questions:
             body = {"question": q["question"], "use_rag": True, "top_k": args.top_k,
-                    "agent": args.agent, "include_superseded": args.no_filter}
+                    "agent": args.agent, "include_superseded": args.no_filter,
+                    "hybrid": args.hybrid}
             if args.min_score is not None:
                 body["min_score"] = args.min_score
+            if args.per_source_limit is not None:
+                body["per_source_limit"] = args.per_source_limit
+            if args.as_of:
+                body["as_of"] = args.as_of
             try:
                 r = client.post("/ask", json=body)
                 r.raise_for_status()
@@ -144,10 +226,15 @@ def main() -> int:
             verdict = ("refused (correct)" if refused else "ANSWERED — should have refused") \
                 if q["group"] == "C" else ("refused — review" if refused else "answered — review")
 
+            judged = judge(client, q, answer, args.judge_agent) if args.judge else None
+            if judged:
+                verdict = f"{judged['verdict']} — {judged['why']}"
+
             results.append({**q, "answer": answer, "sources_retrieved": sources,
                             "scores": [h.get("score") for h in data.get("retrieved", [])],
                             "retrieval": retrieval, "usage": data.get("usage"),
-                            "refused": bool(refused), "verdict": verdict})
+                            "refused": bool(refused), "verdict": verdict,
+                            "judge": judged})
 
             floor = retrieval.get("min_score")
             best = retrieval.get("best_rejected_score")
@@ -164,7 +251,25 @@ def main() -> int:
     print(f"{len(results)} question(s) run.")
     if c:
         print(f"Group C: {refused_ok}/{len(c)} refused correctly.")
-    print("Groups A and B need a human verdict — compare each answer with its Expected line.")
+
+    if args.judge:
+        from collections import Counter
+        tally = Counter((r.get("judge") or {}).get("verdict", "unavailable")
+                        for r in results)
+        print("\nJudged verdicts:")
+        for name in ("correct", "partial", "incorrect", "refused", "unavailable"):
+            if tally.get(name):
+                print(f"  {name:12} {tally[name]}")
+        print("\nA judged verdict is repeatable, not authoritative — it is what makes "
+              "two runs comparable.\nSpot-check anything marked incorrect or unavailable.")
+    else:
+        print("Groups A and B need a human verdict — compare each answer with its "
+              "Expected line.\nOr re-run with --judge to have a model grade them.")
+
+    total = sum((r.get("usage") or {}).get("prompt_tokens", 0) or 0 for r in results)
+    total += sum((r.get("usage") or {}).get("completion_tokens", 0) or 0 for r in results)
+    if total:
+        print(f"\nTokens for this run: {total}")
 
     if args.json:
         args.json.write_text(json.dumps(results, indent=1, ensure_ascii=False), encoding="utf-8")

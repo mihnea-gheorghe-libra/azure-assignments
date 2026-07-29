@@ -16,22 +16,33 @@ the pipeline, each able to reveal its own raw JSON.
 ## The Chat screen — what this project changed
 
 Chat started as an API explorer with a message list. For Libra Assist it had to become
-something a reviewer could actually hold a conversation with, so five things changed.
+something a reviewer could actually hold a conversation with, so these things changed.
 
 **Multi-turn, done in the browser.** `/ask` is stateless: it takes one string and keeps
 nothing. So the conversation lives here, and the previous exchanges are folded into the
-next question before it is sent. The selector in the toolbar sets how many — and it is a
-selector rather than a constant because the trade-off is worth seeing. The composed
-string is also what gets embedded for retrieval, so history helps and then starts to
-hurt:
+next question before it is sent. The selector in the toolbar sets how many, because the
+trade-off is worth seeing:
 
 | Sent as the question | What retrieval did |
 |---|---|
 | `and for EUR?` | Nothing above the floor. Best score 0.4390 — the assistant says it found nothing, correctly, because that string means nothing on its own |
 | The same, with one turn of history | Retrieved the 2026 rate sheet and answered 2.25% p.a. |
 
-Push it to four turns and the old text starts to outweigh the question. Two is the
-default for that reason.
+This used to be a straight trade: the composed string was also what got embedded, so the
+history that made a follow-up answerable also dragged retrieval towards the earlier
+turns, and four turns was worse than two. The backend now takes `retrieval_query`
+separately — the model gets the conversation, the embedding gets the current question
+alone — so history no longer costs retrieval quality.
+
+**Retrieval is adjustable from the toolbar.** `per doc` caps how many chunks any one
+document may contribute, which is what stops two documents filling `top k` and crowding
+out a third the question actually needed; `hybrid` also matches the amounts, percentages
+and codes in the question literally, which is what embeddings are worst at. When either
+one changes the result, the meta row says so — `hybrid · 12-month RON`, `2 deduped`.
+
+**The conversation survives a reload.** The thread and the toolbar settings are kept in
+`localStorage` (last 40 turns), and **clear** discards both. Reloading mid-demo used to
+mean re-typing the question that set the whole thing up.
 
 **Sources are documents, not chunks.** Chunk scores are rolled up per document, so the
 answer is attributed to *the 2026 rate sheet* rather than to *chunk 3*, with the

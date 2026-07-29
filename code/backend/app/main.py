@@ -314,7 +314,10 @@ def search(req: SearchRequest) -> SearchResponse:
     top_k = req.top_k or settings.top_k
     qvec = _embed([req.query])[0]
     result = store.search(qvec, top_k, min_score=req.min_score, filters=req.filters,
-                          include_superseded=req.include_superseded)
+                          include_superseded=req.include_superseded,
+                          per_source_limit=req.per_source_limit,
+                          keyword_query=req.query if req.hybrid else None,
+                          as_of=req.as_of)
     return SearchResponse(
         query=req.query, top_k=top_k, embedding_model=_embedder().describe(),
         query_embedding_preview=[round(x, 5) for x in qvec[:8]],
@@ -330,6 +333,12 @@ def _retrieval_report(result: dict) -> RetrievalReport:
         best_rejected_score=result["best_rejected_score"],
         filter_applied=result["filter_applied"],
         nothing_relevant=not result["hits"],
+        hybrid=result.get("hybrid", False),
+        keyword_terms=result.get("keyword_terms", []),
+        per_source_limit=result.get("per_source_limit"),
+        diversity_dropped=result.get("diversity_dropped", 0),
+        expired_dropped=result.get("expired_dropped", 0),
+        candidates_considered=result.get("candidates_considered", 0),
     )
 
 
@@ -375,9 +384,17 @@ def ask(req: AskRequest) -> AskResponse:
                                 detail="use_rag=true but the collection is empty — POST /ingest first, "
                                        "or set use_rag=false for a plain LLM answer.")
         top_k = req.top_k or settings.top_k
-        qvec = _embed([req.question])[0]
+        # What gets embedded is not always what the model is asked. A multi-turn
+        # client sends the conversation in `question` so the model can resolve
+        # "and for EUR?", but embedding that whole blob drags retrieval towards
+        # the earlier turns; `retrieval_query` carries the current question alone.
+        query_text = req.retrieval_query or req.question
+        qvec = _embed([query_text])[0]
         result = store.search(qvec, top_k, min_score=req.min_score, filters=req.filters,
-                              include_superseded=req.include_superseded)
+                              include_superseded=req.include_superseded,
+                              per_source_limit=req.per_source_limit,
+                              keyword_query=query_text if req.hybrid else None,
+                              as_of=req.as_of)
         retrieved = [SearchHit(**h) for h in result["hits"]]
         report = _retrieval_report(result)
 
@@ -676,6 +693,9 @@ def web_fetch(req: ScrapeRequest) -> ScrapeResponse:
     """
     try:
         result = web.scrape(req.url, max_chars=req.max_chars or 20000)
+    except web.BlockedTarget as e:
+        # 400, not 502: the request was refused on policy, and nothing was sent.
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Fetch failed: {e}")
     return ScrapeResponse(**result.__dict__)

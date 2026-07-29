@@ -17,7 +17,11 @@ import html
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+import ipaddress
+import socket
 from urllib.parse import parse_qs, unquote, urlparse
+
+MAX_REDIRECTS = 5
 
 import httpx
 
@@ -238,13 +242,98 @@ class ScrapeResult:
     stats: dict = field(default_factory=dict)
 
 
-def scrape(url: str, timeout: float = 10.0, max_chars: int = 20000) -> ScrapeResult:
+class BlockedTarget(ValueError):
+    """A URL the fetcher refuses to request. Raised before any network call."""
+
+
+def _is_private_host(host: str) -> bool:
+    """True for anything that is not a public internet address.
+
+    Literal addresses are checked properly; names are resolved first, because
+    a name that resolves to 127.0.0.1 reaches the same place as the number.
+    """
+    host = host.strip("[]").lower()
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        return True
+    candidates: list[str] = []
+    try:
+        ipaddress.ip_address(host)
+        candidates.append(host)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            # Unresolvable: let the HTTP client fail with its own error rather
+            # than reporting this as a policy block.
+            return False
+        candidates.extend(info[4][0] for info in infos)
+    for candidate in candidates:
+        try:
+            ip = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return True
+    return False
+
+
+def assert_fetchable(url: str) -> str:
+    """Normalise a URL and refuse anything that is not a public HTTP(S) page.
+
+    This endpoint takes a URL from the caller and fetches it from *inside* the
+    network the backend runs in — the definition of server-side request forgery.
+    Without this check, `http://localhost:7833` reaches the vector database's
+    admin API, and the cloud metadata endpoints are one guess away. The API has
+    no authentication and open CORS, so the caller can be any page in the
+    operator's browser.
+    """
     if not urlparse(url).scheme:
         url = "https://" + url
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise BlockedTarget(
+            f"only http and https are fetchable, not {parsed.scheme!r} — "
+            "file, ftp and gopher URLs are refused."
+        )
+    host = parsed.hostname or ""
+    if not host:
+        raise BlockedTarget(f"no host in URL {url!r}")
+    if host in BLOCKED_HOSTS or _is_private_host(host):
+        raise BlockedTarget(
+            f"{host} is a private, loopback or link-local address — refusing to "
+            "fetch it. This endpoint reaches whatever the server can reach, so "
+            "it is restricted to the public internet."
+        )
+    return url
 
-    with httpx.Client(follow_redirects=True, timeout=timeout,
+
+# Cloud instance-metadata services. They sit on link-local addresses that
+# `_is_private_host` already rejects; naming them makes the refusal legible.
+BLOCKED_HOSTS = {
+    "169.254.169.254",          # AWS / Azure / GCP IMDS
+    "metadata.google.internal",
+    "metadata.azure.com",
+}
+
+
+def scrape(url: str, timeout: float = 10.0, max_chars: int = 20000) -> ScrapeResult:
+    url = assert_fetchable(url)
+
+    with httpx.Client(follow_redirects=False, timeout=timeout,
                       headers={"User-Agent": USER_AGENT}) as client:
+        # Redirects are followed by hand so each hop is re-checked. Letting
+        # httpx follow them would allow a public URL to bounce to 127.0.0.1,
+        # which is the standard way an allowlist on the first URL is defeated.
         response = client.get(url)
+        for _ in range(MAX_REDIRECTS):
+            if response.status_code not in (301, 302, 303, 307, 308):
+                break
+            location = response.headers.get("location")
+            if not location:
+                break
+            url = assert_fetchable(str(response.url.join(location)))
+            response = client.get(url)
 
     warnings: list[str] = []
     content_type = response.headers.get("content-type", "")

@@ -19,12 +19,22 @@ weakness that this corpus makes visible:
 """
 from __future__ import annotations
 
+import logging
+import re
 import uuid
 from datetime import datetime, timezone
 
 from qdrant_client import QdrantClient, models
 
 from .config import settings
+
+logger = logging.getLogger(__name__)
+
+# When a stage downstream of the vector query can discard hits — a per-source
+# cap, a date filter, a keyword fusion — asking Qdrant for exactly `top_k` rows
+# means finishing with fewer. Over-fetch, then trim to `top_k` at the end.
+OVERSAMPLE = 4
+MAX_OVERSAMPLED = 100
 
 # A fixed namespace makes uuid5 deterministic across processes and restarts.
 # Any constant UUID works; this one is arbitrary and must simply never change,
@@ -59,10 +69,49 @@ class VectorStore:
                 collection_name=self.collection,
                 vectors_config=models.VectorParams(size=dim, distance=models.Distance.COSINE),
             )
+            self._ensure_indexes()
             return
         existing = self._vector_size()
         if existing != dim:
             raise DimensionMismatch(existing, dim)
+        self._ensure_indexes()
+
+    def _ensure_indexes(self) -> None:
+        """Payload indexes for the fields we filter and keyword-search on.
+
+        Without an index Qdrant still answers a filtered query, by scanning —
+        which is invisible at 66 points and the first thing to hurt at 66,000.
+        The full-text index on `text` is what makes hybrid retrieval possible at
+        all: it is the exact-token half that vectors are bad at.
+
+        Creating an index that already exists is a no-op, so this is safe to run
+        on every ingest.
+        """
+        keyword_fields = ("source", "status", "product", "audience", "effective", "doc_id")
+        for field in keyword_fields:
+            self._try_index(field, models.PayloadSchemaType.KEYWORD)
+        self._try_index("index", models.PayloadSchemaType.INTEGER)
+        try:
+            self.client.create_payload_index(
+                collection_name=self.collection,
+                field_name="text",
+                field_schema=models.TextIndexParams(
+                    type=models.TextIndexType.TEXT,
+                    tokenizer=models.TokenizerType.WORD,
+                    min_token_len=2,
+                    max_token_len=30,
+                    lowercase=True,
+                ),
+            )
+        except Exception as e:                 # noqa: BLE001 - index is an optimisation
+            logger.debug("full-text index on 'text' not created: %s", e)
+
+    def _try_index(self, field: str, schema) -> None:
+        try:
+            self.client.create_payload_index(
+                collection_name=self.collection, field_name=field, field_schema=schema)
+        except Exception as e:                 # noqa: BLE001 - index is an optimisation
+            logger.debug("payload index on %r not created: %s", field, e)
 
     def reset(self) -> bool:
         if self.client.collection_exists(self.collection):
@@ -132,8 +181,13 @@ class VectorStore:
                     models.FieldCondition(key="index", range=models.Range(gte=new_count)),
                 ])),
             )
-        except Exception:                      # noqa: BLE001 - pruning is best-effort
-            pass
+        except Exception as e:                 # noqa: BLE001 - pruning is best-effort
+            # Best-effort, but not silent: surviving orphans are chunks of text
+            # nobody can reach through the document they came from, and a
+            # confusing retrieval result later starts here.
+            logger.warning(
+                "could not prune chunks past index %d of source %r — "
+                "stale chunks may remain: %s", new_count, source, e)
 
     def count_source(self, source: str) -> int:
         """How many chunks this document already has stored."""
@@ -147,7 +201,8 @@ class VectorStore:
                 ]),
                 exact=True,
             ).count
-        except Exception:                      # noqa: BLE001 - reporting only
+        except Exception as e:                 # noqa: BLE001 - reporting only
+            logger.warning("could not count chunks for source %r: %s", source, e)
             return 0
 
     @staticmethod
@@ -198,9 +253,96 @@ class VectorStore:
             return None
         return models.Filter(must=must or None, must_not=must_not or None)
 
+    # Tokens a vector is poor at but a customer question turns on: amounts,
+    # percentages, dates, product codes. Ordinary words are left to the vector.
+    # Order matters: the most specific alternative has to be tried first, or
+    # "12-month" is consumed as the bare number "12".
+    _DISTINCTIVE = re.compile(r"\d+[-–]month|\d[\d.,]*%|\d[\d.,]*|[A-Z]{2,}\d*")
+
+    @staticmethod
+    def keyword_terms(query: str) -> list[str]:
+        """The parts of a question worth matching literally.
+
+        "What does breaking a 12-month RON deposit cost?" yields `12-month` and
+        `RON`. Nothing else here is a term a full-text index improves on.
+        """
+        terms = {t.strip(".,") for t in VectorStore._DISTINCTIVE.findall(query)}
+        return sorted(t for t in terms if len(t) > 1)
+
+    @staticmethod
+    def _fuse(vector_hits: list[dict], keyword_hits: list[dict], k: int = 60) -> list[dict]:
+        """Reciprocal rank fusion of two rankings.
+
+        RRF scores by *position*, not by score, which is what makes it safe to
+        combine a cosine ranking with a keyword ranking whose numbers mean
+        something entirely different. A chunk both halves like ends up above one
+        that only the vector liked.
+        """
+        ranks: dict[str, dict] = {}
+        for ranking in (vector_hits, keyword_hits):
+            for position, hit in enumerate(ranking):
+                entry = ranks.setdefault(hit["id"], {"hit": hit, "rrf": 0.0})
+                entry["rrf"] += 1.0 / (k + position + 1)
+                # Keep the cosine score from whichever ranking scored it higher,
+                # so the floor downstream still compares like with like.
+                if hit["score"] > entry["hit"]["score"]:
+                    entry["hit"] = hit
+        merged = sorted(ranks.values(), key=lambda e: e["rrf"], reverse=True)
+        out = []
+        for entry in merged:
+            hit = dict(entry["hit"])
+            hit["rrf_score"] = round(entry["rrf"], 6)
+            out.append(hit)
+        return out
+
+    @staticmethod
+    def _cap_per_source(hits: list[dict], limit: int | None) -> tuple[list[dict], int]:
+        """Keep at most `limit` chunks from any one document, in score order.
+
+        The problem this solves is specific and was measured: a question needing
+        four documents retrieved five chunks drawn from three, because two
+        documents contributed two chunks each and crowded the fourth out. Raising
+        `top_k` spends the context budget on near-duplicates; capping per source
+        spends it on the document that was missing.
+        """
+        if not limit or limit < 1:
+            return hits, 0
+        seen: dict[str, int] = {}
+        kept, dropped = [], 0
+        for hit in hits:
+            source = hit.get("source") or "unknown"
+            if seen.get(source, 0) >= limit:
+                dropped += 1
+                continue
+            seen[source] = seen.get(source, 0) + 1
+            kept.append(hit)
+        return kept, dropped
+
+    @staticmethod
+    def _drop_expired(hits: list[dict], as_of: str | None) -> tuple[list[dict], int]:
+        """Remove documents not in force on `as_of` (an ISO date).
+
+        Applied in Python rather than as a Qdrant range condition because the
+        dates are stored as strings and the range types differ across client
+        versions; ISO dates compare correctly as strings, and the query is
+        over-fetched so the trim does not starve the result.
+        """
+        if not as_of:
+            return hits, 0
+        kept, dropped = [], 0
+        for hit in hits:
+            effective, expires = hit.get("effective"), hit.get("expires")
+            if (effective and str(effective) > as_of) or (expires and str(expires) < as_of):
+                dropped += 1
+                continue
+            kept.append(hit)
+        return kept, dropped
+
     def search(self, vector: list[float], top_k: int, min_score: float | None = None,
-               filters: dict | None = None, include_superseded: bool = False) -> dict:
-        """Nearest chunks, filtered by payload and floored by score.
+               filters: dict | None = None, include_superseded: bool = False,
+               per_source_limit: int | None = None, keyword_query: str | None = None,
+               as_of: str | None = None) -> dict:
+        """Nearest chunks: optionally hybrid, diversified, dated, and floored.
 
         Returns the kept hits *and* what was rejected. The rejects matter: a
         query that retrieves five passages all scoring 0.38 has not found
@@ -210,21 +352,68 @@ class VectorStore:
         floor = settings.retrieval_min_score if min_score is None else min_score
         qfilter = self._build_filter(filters, include_superseded)
 
-        hits = self.client.query_points(
-            collection_name=self.collection, query=vector, limit=top_k,
-            with_payload=True, query_filter=qfilter,
-        ).points
+        needs_headroom = bool(per_source_limit or as_of or keyword_query)
+        limit = min(top_k * OVERSAMPLE, MAX_OVERSAMPLED) if needs_headroom else top_k
 
-        scored = [self._hit(h) for h in hits]
-        kept = [h for h in scored if h["score"] >= floor]
-        rejected = [h for h in scored if h["score"] < floor]
+        vector_hits = [self._hit(h) for h in self.client.query_points(
+            collection_name=self.collection, query=vector, limit=limit,
+            with_payload=True, query_filter=qfilter,
+        ).points]
+
+        terms = self.keyword_terms(keyword_query) if keyword_query else []
+        keyword_used = False
+        if terms:
+            try:
+                keyword_hits = [self._hit(h) for h in self.client.query_points(
+                    collection_name=self.collection, query=vector, limit=limit,
+                    with_payload=True,
+                    query_filter=self._with_text_match(qfilter, terms),
+                ).points]
+                if keyword_hits:
+                    vector_hits = self._fuse(vector_hits, keyword_hits)
+                    keyword_used = True
+            except Exception as e:             # noqa: BLE001 - hybrid is an enhancement
+                # No full-text index, or an older server: vector-only is still
+                # a correct answer, so degrade rather than fail the request.
+                logger.warning("keyword half of hybrid retrieval unavailable: %s", e)
+
+        dated, expired_dropped = self._drop_expired(vector_hits, as_of)
+        diversified, diversity_dropped = self._cap_per_source(dated, per_source_limit)
+        final = diversified[:top_k]
+
+        kept = [h for h in final if h["score"] >= floor]
+        rejected = [h for h in final if h["score"] < floor]
         return {
             "hits": kept,
             "min_score": floor,
             "rejected_count": len(rejected),
             "best_rejected_score": max((h["score"] for h in rejected), default=None),
             "filter_applied": qfilter is not None,
+            "hybrid": keyword_used,
+            "keyword_terms": terms,
+            "per_source_limit": per_source_limit,
+            "diversity_dropped": diversity_dropped,
+            "expired_dropped": expired_dropped,
+            "candidates_considered": len(vector_hits),
         }
+
+    @staticmethod
+    def _with_text_match(base: models.Filter | None, terms: list[str]) -> models.Filter:
+        """Copy `base`, adding "the text contains at least one of these terms".
+
+        Qdrant treats `should` as "at least one of these must match", and
+        combines it with `must` by AND — so this narrows the existing filter
+        rather than widening it.
+        """
+        should = [models.FieldCondition(key="text", match=models.MatchText(text=t))
+                  for t in terms]
+        if base is None:
+            return models.Filter(should=should)
+        return models.Filter(
+            must=getattr(base, "must", None),
+            must_not=getattr(base, "must_not", None),
+            should=should,
+        )
 
     @staticmethod
     def _hit(h) -> dict:
@@ -239,6 +428,7 @@ class VectorStore:
             "title": p.get("title"),
             "product": p.get("product"),
             "effective": p.get("effective"),
+            "expires": p.get("expires"),
             "version": p.get("version"),
             "status": p.get("status"),
         }
@@ -284,7 +474,8 @@ class VectorStore:
                     entry["chunks"] += 1
                 if offset is None:
                     break
-        except Exception:                      # noqa: BLE001 - introspection only
+        except Exception as e:                 # noqa: BLE001 - introspection only
+            logger.warning("could not enumerate sources in %r: %s", self.collection, e)
             return []
         return sorted(counts.values(), key=lambda e: e["source"])
 

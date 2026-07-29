@@ -1,0 +1,87 @@
+name: CI
+
+# The tests here need no Qdrant, no Azure credential and no network: they cover
+# chunking, id derivation, filter construction, ranking, the fetch guard and the
+# corpus itself. That is what makes running them on every push worthwhile.
+on:
+  push:
+    branches: [main, project]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    defaults:
+      run:
+        working-directory: code/backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: code/backend/uv.lock
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Run tests
+        run: uv run pytest
+
+  frontend:
+    name: Frontend build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: code/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: code/frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+  secrets:
+    name: No credentials committed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: .env must never be tracked
+        run: |
+          if git ls-files --error-unmatch code/backend/.env >/dev/null 2>&1; then
+            echo "::error::code/backend/.env is tracked — it holds the Foundry key."
+            exit 1
+          fi
+          echo "OK: .env is not tracked."
+
+      - name: No obvious key material in tracked files
+        run: |
+          if git grep -nIE "(sk-[A-Za-z0-9]{20,}|AZURE_AI_API_KEY=[A-Za-z0-9]{20,})" \
+               -- . ':!*.example' ':!.github/*' ; then
+            echo "::error::possible credential in a tracked file"
+            exit 1
+          fi
+          echo "OK: no key material found."

@@ -263,7 +263,7 @@ Firewall dropping the inbound connection to `python.exe`.
 | Step | Call | What to look at |
 |---|---|---|
 | 1 | `GET /health` | Everything green, which providers are active |
-| 2 | `POST /chunk` ×4 strategies | Same text, different boundaries — static cuts mid-sentence, semantic follows meaning |
+| 2 | `POST /chunk` ×5 strategies | Same text, different boundaries — static cuts mid-sentence, semantic follows meaning, heading follows structure |
 | 3 | `POST /ingest` | Chunks became vectors: dimension, first 8 numbers of an embedding |
 | 4 | `GET /collection` | What Qdrant now holds |
 | 5 | `POST /search` | Paraphrased query still finds the right chunk — cosine scores, descending |
@@ -316,10 +316,71 @@ POST /tools/transcribe   # upload a WAV → text
 approach could not do (JavaScript rendering, bot walls, consent banners, non-HTML
 formats). That list is the argument for managed grounding.
 
-Chunking strategies (`strategy` in the request body): `static` (fixed windows),
-`sentence` (N sentences per chunk), `dynamic` (paragraph/sentence-aware packing with
-overlap), `semantic` (sentence embeddings; new chunk where adjacent cosine similarity
-drops below `semantic_threshold` — needs the embedding provider configured).
+It fetches from inside the network this process runs in, so it refuses private,
+loopback, link-local and cloud-metadata addresses, and re-checks every redirect hop
+rather than letting the HTTP client follow them. A refused target returns **400**,
+not 502 — nothing was sent. Without that guard, `http://localhost:7833` reaches this
+project's own vector database from any page open in your browser, because the API has
+no authentication and open CORS.
+
+## Chunking strategies
+
+`strategy` in the request body:
+
+| Strategy | What it does |
+|---|---|
+| `static` | Fixed character windows. The baseline that cuts words in half |
+| `sentence` | N sentences per chunk |
+| `dynamic` | Paragraph- and sentence-aware packing with overlap. The default |
+| `semantic` | Sentence embeddings; a new chunk where adjacent cosine similarity drops below `semantic_threshold` — needs the embedding provider configured |
+| `heading` | Splits on Markdown headings, keeps each chunk under its own heading, and prefixes the heading trail so a chunk retrieved alone still names its subject |
+
+`dynamic` and `heading` treat **tables and lists as structure, not prose**: a table is
+split between rows with the header row repeated on each piece, and a list item is never
+cut in half. This matters because a Markdown table contains no sentence punctuation, so
+without it the whole table is one oversize "sentence" that gets hard-split at a raw
+character offset — leaving rows of numbers with no header to say what they charge for.
+
+`chunk_overlap` must be smaller than `chunk_size`, and a request that would produce more
+than 5,000 chunks is rejected with **422**. An overlap at or above the window size
+advances one character at a time, which turns a 200 kB document into 200,000 chunks —
+and on `/ingest`, 200,000 embedding calls.
+
+## Retrieval options
+
+`/search` and `/ask` both accept these:
+
+| Option | Effect |
+|---|---|
+| `min_score` | Cosine floor. Hits below it are reported as rejected, not returned |
+| `filters` | Exact-match payload filters, e.g. `{"product": "savings"}` |
+| `include_superseded` | Superseded documents are excluded by default |
+| `per_source_limit` | At most this many chunks from any one document, so two documents cannot fill `top_k` and crowd out a third the question needed |
+| `hybrid` | Fuse the vector ranking with a full-text match on the amounts, percentages and codes in the query, by reciprocal rank fusion. Falls back to vector-only if no text index exists |
+| `as_of` | ISO date; keeps only documents in force then, by their `effective`/`expires` dates |
+
+`/ask` additionally takes **`retrieval_query`** — what to embed, when it should differ
+from what the model is asked. A multi-turn client sends the conversation in `question`
+so the model can resolve "and for EUR?", and the current question alone here; otherwise
+the previous turns get embedded too and retrieval drifts towards whatever was discussed
+earlier.
+
+## Tests
+
+```bash
+uv sync --group dev
+uv run pytest
+```
+
+142 tests, and they need **no Qdrant, no Azure credential and no network** — which is
+what lets them run on every push (see `.github/workflows/ci.yml`). They cover chunking
+and its structure handling, chunk-id derivation, payload discipline, filter
+construction, rank fusion, the diversity cap, date filtering, the fetch guard, the
+corpus loader, the corpus's own cross-references, and the evaluation judge's failure
+modes.
+
+They do not cover embedding or generation. That half is
+`scripts/evaluate.py --judge`, which needs the live stack.
 
 ## Choosing providers
 

@@ -78,7 +78,9 @@ def main() -> int:
     ap.add_argument("--data", type=Path, default=DEFAULT_DATA, help="corpus directory")
     ap.add_argument("--api", default=DEFAULT_API, help="backend base URL")
     ap.add_argument("--strategy", default="dynamic",
-                    choices=["static", "sentence", "dynamic", "semantic"])
+                    choices=["static", "sentence", "dynamic", "semantic", "heading"],
+                    help="'heading' keeps each chunk under its own Markdown heading "
+                         "and prefixes the heading trail to it")
     ap.add_argument("--chunk-size", type=int, default=700)
     ap.add_argument("--chunk-overlap", type=int, default=100)
     ap.add_argument("--reset", action="store_true", help="DELETE /collection first")

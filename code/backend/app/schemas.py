@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from typing import Literal, Optional  # noqa: F401  (Literal used by AskRequest)
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-Strategy = Literal["static", "dynamic", "sentence", "semantic"]
+Strategy = Literal["static", "dynamic", "sentence", "semantic", "heading"]
+
+# An upper bound on a single request's text. Without one, /ingest will happily
+# accept a 50 MB paste and bill an embedding call for every chunk of it.
+MAX_TEXT_CHARS = 200_000
 
 
 # --- chunking -----------------------------------------------------------------
@@ -19,12 +23,30 @@ class ChunkRequest(BaseModel):
         "chunk_overlap": 30,
     }]}}
 
-    text: str = Field(..., description="Raw text to split", min_length=1)
+    text: str = Field(..., description="Raw text to split", min_length=1,
+                      max_length=MAX_TEXT_CHARS)
     strategy: Optional[Strategy] = Field(None, description="Defaults to CHUNK_STRATEGY from .env")
-    chunk_size: Optional[int] = Field(None, ge=50, description="Target size, characters (≥ 50)")
-    chunk_overlap: Optional[int] = Field(None, ge=0, description="Overlap, characters")
-    sentences_per_chunk: Optional[int] = Field(None, ge=1, description="'sentence' strategy only")
+    chunk_size: Optional[int] = Field(None, ge=50, le=20_000,
+                                      description="Target size, characters (50–20000)")
+    chunk_overlap: Optional[int] = Field(None, ge=0, le=19_999,
+                                         description="Overlap, characters — must be < chunk_size")
+    sentences_per_chunk: Optional[int] = Field(None, ge=1, le=200, description="'sentence' strategy only")
     semantic_threshold: Optional[float] = Field(None, gt=0, le=1, description="'semantic' strategy only — 0 < t ≤ 1")
+
+    @model_validator(mode="after")
+    def _overlap_below_size(self):
+        """An overlap at or above the window size advances one character at a
+        time, so a 200 kB document becomes 200,000 chunks — and on /ingest,
+        200,000 embedding calls. Rejected here rather than discovered on the
+        bill. `chunking.validate_params` repeats the check for direct callers.
+        """
+        if (self.chunk_size is not None and self.chunk_overlap is not None
+                and self.chunk_overlap >= self.chunk_size):
+            raise ValueError(
+                f"chunk_overlap ({self.chunk_overlap}) must be smaller than "
+                f"chunk_size ({self.chunk_size})"
+            )
+        return self
 
 
 class ChunkInfo(BaseModel):
@@ -99,6 +121,24 @@ class SearchRequest(BaseModel):
         description="Superseded documents are excluded by default — the 2025 rate sheet "
                     "should not compete with the 2026 one. Set true to search history.",
     )
+    per_source_limit: Optional[int] = Field(
+        None, ge=1, le=10,
+        description="At most this many chunks from any one document. Stops two "
+                    "documents filling top_k and crowding out the third that the "
+                    "question actually needed.",
+    )
+    hybrid: bool = Field(
+        False,
+        description="Fuse the vector ranking with a full-text match on the amounts, "
+                    "percentages and codes in the query — the tokens embeddings are "
+                    "worst at. Degrades to vector-only if no text index exists.",
+    )
+    as_of: Optional[str] = Field(
+        None, pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="ISO date. Keeps only documents in force then, by their "
+                    "effective/expires dates — version control by date rather "
+                    "than by a hand-maintained status flag.",
+    )
 
 
 class SearchHit(BaseModel):
@@ -111,8 +151,12 @@ class SearchHit(BaseModel):
     title: Optional[str] = None
     product: Optional[str] = None
     effective: Optional[str] = None
+    expires: Optional[str] = None
     version: Optional[int] = None
     status: Optional[str] = None
+    rrf_score: Optional[float] = Field(
+        None, description="Fusion score — present only when hybrid retrieval ran"
+    )
 
 
 class RetrievalReport(BaseModel):
@@ -130,6 +174,20 @@ class RetrievalReport(BaseModel):
     filter_applied: bool
     nothing_relevant: bool = Field(
         description="True when the floor left no hits at all — say so instead of answering"
+    )
+    hybrid: bool = Field(False, description="Whether the keyword half actually ran")
+    keyword_terms: list[str] = Field(
+        default_factory=list, description="The literal terms pulled out of the query"
+    )
+    per_source_limit: Optional[int] = None
+    diversity_dropped: int = Field(
+        0, description="Hits discarded because their document had already contributed"
+    )
+    expired_dropped: int = Field(
+        0, description="Hits discarded for not being in force on `as_of`"
+    )
+    candidates_considered: int = Field(
+        0, description="How many hits were examined before trimming to top_k"
     )
 
 
@@ -151,13 +209,26 @@ class AskRequest(BaseModel):
         "agent": "lyrical",
     }]}}
 
-    question: str = Field(..., min_length=1)
+    question: str = Field(..., min_length=1, max_length=MAX_TEXT_CHARS)
+    retrieval_query: Optional[str] = Field(
+        None, min_length=1, max_length=4000,
+        description="What to embed for retrieval, when it should differ from what the "
+                    "model is asked. A multi-turn client sends the conversation in "
+                    "`question` so the model has context, and the current question "
+                    "alone here — otherwise the previous turns get embedded too and "
+                    "retrieval drifts towards whatever was discussed earlier. "
+                    "Defaults to `question`.",
+    )
     use_rag: bool = Field(True, description="false = plain LLM; true = retrieve then augment")
     top_k: Optional[int] = Field(None, ge=1, le=50)
     temperature: Optional[float] = Field(None, ge=0, le=2)
     min_score: Optional[float] = Field(None, ge=0, le=1, description="See /search")
     filters: Optional[dict] = Field(None, description="See /search")
     include_superseded: bool = Field(False, description="See /search")
+    per_source_limit: Optional[int] = Field(None, ge=1, le=10, description="See /search")
+    hybrid: bool = Field(False, description="See /search")
+    as_of: Optional[str] = Field(
+        None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="See /search")
     agent: Optional[str] = Field(
         None,
         description="Persona name from app/agents/personas/ — try 'default', 'lyrical', "

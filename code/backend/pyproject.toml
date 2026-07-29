@@ -18,6 +18,20 @@ dependencies = [
     "tiktoken>=0.7",
 ]
 
+[dependency-groups]
+# Test-only. Installed by `uv sync --group dev`; the runtime image does not need them.
+dev = [
+    "pytest>=8.0",
+]
+
 [tool.uv]
 # This is an application, not an installable package — sync dependencies only.
 package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# tests/ imports both `app.*` and the standalone scripts, and conftest.py puts
+# the backend directory on sys.path for the first of those.
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+filterwarnings = ["error::DeprecationWarning:app.*"]

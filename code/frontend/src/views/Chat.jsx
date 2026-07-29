@@ -6,14 +6,16 @@ import { Err, RunsOnBadge } from '../components'
 // each past answer to keep. The backend is stateless — /ask takes one string —
 // so multi-turn is this component's job.
 //
-// The catch, and it is worth understanding rather than hiding: the string sent
-// as `question` is also the string that gets embedded for retrieval. Including
-// the previous turn genuinely helps a follow-up like "and for EUR?", which is
-// meaningless on its own; including six turns starts to drown the actual
-// question in old text and retrieval drifts. Two exchanges, with past answers
-// clipped, is the compromise. The selector lets a reviewer watch it matter.
+// History used to be a straight trade: the string sent as `question` was also
+// the string embedded for retrieval, so the previous turn that made "and for
+// EUR?" answerable also dragged retrieval towards whatever came before it. The
+// backend now takes `retrieval_query` separately, so the model gets the
+// conversation and the embedding gets the current question alone. History is no
+// longer paid for in retrieval quality, which is why four turns is now safe.
 const HISTORY_CHOICES = [0, 1, 2, 4]
 const ANSWER_CLIP = 320
+const STORAGE_KEY = 'libra-assist-chat-v1'
+const SETTINGS_KEY = 'libra-assist-settings-v1'
 
 function buildQuestion(messages, text, turns) {
   if (!turns) return text
@@ -50,16 +52,33 @@ function documentsUsed(retrieved) {
   return [...byDoc.values()].sort((a, b) => b.best - a.best)
 }
 
+/** Read a persisted value, tolerating a corrupt or absent entry. */
+function restore(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw ? { ...fallback, ...JSON.parse(raw) } : fallback
+  } catch {
+    return fallback
+  }
+}
+
+const SAVED = restore(SETTINGS_KEY, {
+  agent: 'default', useRag: true, mode: 'local', topK: 5, historyTurns: 2,
+  perSourceLimit: 2, hybrid: true,
+})
+
 export default function Chat({ agents, hostedOnly = [], foundry }) {
-  const [messages, setMessages] = useState([])
+  const [messages, setMessages] = useState(() => restore(STORAGE_KEY, { m: [] }).m || [])
   const [question, setQuestion] = useState('')
-  const [agent, setAgent] = useState('default')
-  const [useRag, setUseRag] = useState(true)
+  const [agent, setAgent] = useState(SAVED.agent)
+  const [useRag, setUseRag] = useState(SAVED.useRag)
   const [factCheck, setFactCheck] = useState(false)
-  const [mode, setMode] = useState('local')
-  const [topK, setTopK] = useState(5)
+  const [mode, setMode] = useState(SAVED.mode)
+  const [topK, setTopK] = useState(SAVED.topK)
   const [temp, setTemp] = useState(null)             // null until a persona is loaded
-  const [historyTurns, setHistoryTurns] = useState(2)
+  const [historyTurns, setHistoryTurns] = useState(SAVED.historyTurns)
+  const [perSourceLimit, setPerSourceLimit] = useState(SAVED.perSourceLimit)
+  const [hybrid, setHybrid] = useState(SAVED.hybrid)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [speaking, setSpeaking] = useState(null)     // index whose audio is playing
@@ -70,6 +89,30 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
   const speechRun = useRef(0)                        // invalidates in-flight synthesis
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, busy])
+
+  // Persist the conversation and the toolbar. A reload used to lose the whole
+  // thread, which during a demo means re-typing the question that set it up.
+  // Quota is the one real failure here: a long thread with full retrieval
+  // payloads can exceed it, so we keep the last 40 turns and fail quietly.
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ m: messages.slice(-40) }))
+    } catch { /* quota exceeded — the conversation on screen is unaffected */ }
+  }, [messages])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+        agent, useRag, mode, topK, historyTurns, perSourceLimit, hybrid,
+      }))
+    } catch { /* not worth interrupting the user over */ }
+  }, [agent, useRag, mode, topK, historyTurns, perSourceLimit, hybrid])
+
+  function clearConversation() {
+    stopSpeech()
+    setMessages([])
+    try { localStorage.removeItem(STORAGE_KEY) } catch { /* nothing to undo */ }
+  }
 
   // --- speech ---------------------------------------------------------------
   // /tools/speak returns WAV bytes from Azure AI Speech. A Foundry AIServices
@@ -135,6 +178,15 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
       const data = await api.ask({
         question: sent, use_rag: useRag, top_k: Number(topK), agent, agent_mode: mode,
         fact_check: factCheck,
+        // The model reads the conversation; retrieval embeds only what was just
+        // asked. Sending both is what lets history grow without dragging the
+        // search towards the earlier turns.
+        ...(sent === text ? {} : { retrieval_query: text }),
+        // A number input yields a string, and "0" is truthy — so compare the
+        // number. 0 means "no cap" and must omit the field, not send zero,
+        // which the API rejects.
+        ...(Number(perSourceLimit) >= 1 ? { per_source_limit: Number(perSourceLimit) } : {}),
+        hybrid,
         // Omitted entirely when untouched, so the persona file stays in charge —
         // sending a number here would silently override whatever the JSON says.
         ...(temp === null ? {} : { temperature: Number(temp) }),
@@ -220,6 +272,21 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
           <input type="number" min="1" max="10" value={topK}
                  onChange={(e) => setTopK(e.target.value)} />
         </label>
+        <label className="num-ctl"
+               title="At most this many chunks from any one document. 0 turns the cap off. A question needing four documents loses the fourth when two documents contribute two chunks each.">
+          per doc
+          <input type="number" min="0" max="5" value={perSourceLimit}
+                 onChange={(e) => setPerSourceLimit(e.target.value)} />
+        </label>
+        <label className="check" style={{ margin: 0 }}
+               title="Also match the amounts, percentages and codes in the question literally — the tokens embeddings handle worst">
+          <input type="checkbox" checked={hybrid} onChange={(e) => setHybrid(e.target.checked)} />
+          hybrid
+        </label>
+        <button className="btn btn-outline btn-sm" onClick={clearConversation}
+                disabled={!messages.length} title="Clear the conversation and its saved copy">
+          clear
+        </button>
 
         {/* Temperature, overridable per request. It starts at whatever the persona
             JSON says and follows the persona when you switch — so the default is
@@ -304,6 +371,18 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
                 {r && !nothing && r.rejected_count > 0 && (
                   <span className="badge muted" title={`Below the ${r.min_score} relevance floor`}>
                     {r.rejected_count} dropped
+                  </span>
+                )}
+                {r?.hybrid && r.keyword_terms?.length > 0 && (
+                  <span className="badge muted"
+                        title={`Matched literally as well as semantically: ${r.keyword_terms.join(', ')}`}>
+                    hybrid · {r.keyword_terms.join(' ')}
+                  </span>
+                )}
+                {r?.diversity_dropped > 0 && (
+                  <span className="badge muted"
+                        title={`${r.diversity_dropped} chunk(s) skipped because their document had already contributed ${r.per_source_limit}. That is what makes room for another document.`}>
+                    {r.diversity_dropped} deduped
                   </span>
                 )}
                 <button className="btn btn-outline btn-sm speak-btn"
