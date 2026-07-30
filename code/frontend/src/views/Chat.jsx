@@ -313,7 +313,6 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
             hosted agents off — key auth
           </span>
         )}
-        <button className="btn btn-outline btn-sm" onClick={() => { stopSpeech(); setMessages([]) }}>clear</button>
         {current && <span className="badge muted" title={current.description}>temp {current.temperature ?? '—'}</span>}
       </div>
 
