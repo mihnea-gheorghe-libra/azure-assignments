@@ -44,6 +44,12 @@ ai-acad-foundry-2026/
 └── _raw_inputs/   (git-ignored)            ← private source material (WhatsApp, spreadsheet, logs)
 ```
 
+## Presenting it
+
+[`DEMO.md`](DEMO.md) is a presenter's runbook — what to start, what to click, what
+should appear, and one line per step saying why it matters. Romanian version:
+[`DEMO.ro.md`](DEMO.ro.md).
+
 ## The final project, in three commands
 
 Full instructions in [`code/backend/README.md`](code/backend/README.md); the short version,
