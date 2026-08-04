@@ -34,6 +34,14 @@ TIMEOUT = 180.0
 KNOWN_KEYS = {"title", "doc_id", "product", "audience", "effective", "expires",
               "version", "status", "supersedes", "superseded_by"}
 
+# Files in data/ that sit beside the corpus because they describe it, and must
+# never be ingested into it. `questions.md` holds the expected answers and
+# `redteam.md` holds the attacks — putting either into the knowledge base would
+# let the assistant retrieve the answer key, and would quietly invalidate every
+# score measured against it. The poison fixture is excluded structurally instead:
+# it lives in data/redteam/, which this glob does not descend into.
+NOT_CORPUS = {"readme.md", "questions.md", "redteam.md"}
+
 
 def parse_front_matter(raw: str) -> tuple[dict, str]:
     """Split `---` delimited scalar front matter from the body.
@@ -63,7 +71,7 @@ def parse_front_matter(raw: str) -> tuple[dict, str]:
 def documents(data_dir: Path, only: list[str] | None) -> list[tuple[Path, dict, str]]:
     found = []
     for path in sorted(data_dir.glob("*.md")):
-        if path.name.lower() == "readme.md" or path.name == "questions.md":
+        if path.name.lower() in NOT_CORPUS:
             continue
         if only and not any(token in path.name for token in only):
             continue
