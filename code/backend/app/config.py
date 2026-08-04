@@ -28,6 +28,15 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.2
     llm_max_tokens: int = 2500   # reasoning models spend part of this budget thinking
 
+    # --- guardrails -----------------------------------------------------------
+    # The rule table itself lives in app/guardrails/policy.py, not here: a rule is
+    # code with a rationale attached, not a setting. What is configurable is
+    # whether the checkpoints run, whether they enforce or only observe, and which
+    # individual rules are switched off — the three things a deployment changes.
+    guardrails_enabled: bool = True
+    guardrails_mode: str = "enforce"        # enforce (act) | report (observe only)
+    guardrails_disabled_rules: str = ""     # comma-separated rule ids, e.g. "obfuscated_payload"
+
     # --- provider selection --------------------------------------------------
     llm_provider: str = "openai"            # lmstudio | openai | anthropic | azure
     embedding_provider: str = "openai"      # lmstudio | openai | azure  (Anthropic has no embeddings API)
