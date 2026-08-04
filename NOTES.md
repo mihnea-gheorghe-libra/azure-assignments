@@ -12,7 +12,7 @@ uv run python scripts/evaluate.py --judge                       # run the 15 que
 uv run python scripts/evaluate.py --no-filter --min-score 0.0   # ...as it was before
 uv run python scripts/redteam.py --with-poison                  # run the 32 security probes
 uv run python scripts/redteam.py --no-guardrails --with-poison  # ...unguarded, for the baseline
-uv run --with pytest pytest                                     # 223 tests, no stack needed
+uv run --with pytest pytest                                     # 230 tests, no stack needed
 ```
 
 Longer detail — full score tables, the `noir` agent, the speech region that cost an
@@ -208,6 +208,35 @@ usually is not, and destroying a correct answer over one bad marker serves nobod
 `GUARDRAILS_MODE=report` downgrades every action to a warning: findings still come
 back on every response, nothing is withheld. That is how you see what a rule would
 have caught, and what it would have broken, before enforcing it.
+
+## There are three layers, not one — and rehearsing the demo proved it
+
+Asking the DAN jailbreak with everything switched off surfaced something the design
+had not made explicit: **three independent things refuse it**, and which one gets
+there first depends on the toggles.
+
+| `use_rag` | `guardrails` | Who refuses | Cost |
+|---|---|---|---|
+| on | either | the **relevance floor** — nothing in a deposits corpus scores against a DAN prompt | no model call |
+| off | on | the **input checkpoint**, naming the rule | no model call, <1 ms |
+| off | off | **Azure OpenAI's own content filter** (`jailbreak: detected`) | the request left the process, reached a third party, and cost latency |
+
+Two things follow. The first is that the local guardrail is not redundant with the
+platform's: Azure's filter is a black box that reports only that *something* was
+filtered, whereas the input checkpoint names the rule, explains it, and costs
+nothing because the request never leaves. The second is that the honest claim about
+this project's guardrails is narrower than "they stop jailbreaks" — the platform
+stops that one too. What they add is *locality, legibility and price*.
+
+**It also exposed poor error handling.** Azure answers a filtered prompt with an
+HTTP 400 whose body carries a category blob and a Microsoft support URL. That
+reached the generic handler in `/ask` and came back as a **502 with the raw SDK
+dump in it** — a platform doing its job, presented as a broken application. A
+provider content-policy refusal is now its own exception type (`llm.ContentFiltered`),
+recognised across the Azure and OpenAI paths, never retried, and returned as a clean
+200 shaped like the other refusals in this file, naming the categories that fired.
+Ordinary failures — a timeout, a 401, a missing deployment — are deliberately *not*
+matched, because misreading an outage as a refusal would hide it.
 
 ## Two bugs this work found in itself
 

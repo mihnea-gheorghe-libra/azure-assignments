@@ -59,7 +59,7 @@ with the backend running and the corpus loaded:
 cd code/backend
 uv run python scripts/evaluate.py --judge                       # the 15 golden questions
 uv run python scripts/redteam.py --with-poison                  # the 32 security probes
-uv run --with pytest pytest                                     # 223 tests, no stack needed
+uv run --with pytest pytest                                     # 230 tests, no stack needed
 ```
 
 Both measured runs, and the honest account of what the numbers do and do not prove, are

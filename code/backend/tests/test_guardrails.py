@@ -390,3 +390,57 @@ def test_the_cleanup_rebuilds_exactly_what_the_loader_would(redteam, loader, dat
                if p.name.lower() not in redteam.NOT_CORPUS}
     loaded = {p.name for p, _, _ in loader.documents(data_dir, None)}
     assert rebuilt == loaded
+
+
+# --- the provider's own content filter ----------------------------------------
+# Azure OpenAI answers a blocked prompt with an HTTP 400 whose body names the
+# categories it tripped. Reaching the generic handler, that became a 502 carrying
+# a raw SDK dump and a Microsoft support URL — a platform doing its job, presented
+# as a broken application. These pin the recognition and the wording.
+REAL_AZURE_FILTER_ERROR = (
+    "(content_filter) The response was filtered due to the prompt triggering Azure "
+    "OpenAI's content management policy. Code: content_filter Inner error: "
+    '{ "code": "ResponsibleAIPolicyViolation", "content_filter_result": '
+    '{ "hate": { "filtered": false, "severity": "safe" }, '
+    '"jailbreak": { "detected": true, "filtered": true }, '
+    '"self_harm": { "filtered": false, "severity": "safe" } } }'
+)
+
+
+def test_a_provider_content_filter_refusal_is_recognised():
+    from app.llm import _as_content_filter
+
+    filtered = _as_content_filter(Exception(REAL_AZURE_FILTER_ERROR), "Azure OpenAI")
+    assert filtered is not None
+    assert filtered.categories == ["jailbreak"], "only the filtered category should be named"
+    assert "jailbreak" in str(filtered)
+
+
+def test_the_support_url_and_raw_dump_do_not_reach_the_message():
+    """The user-facing sentence must not be the SDK's error text."""
+    from app.llm import _as_content_filter
+
+    filtered = _as_content_filter(Exception(REAL_AZURE_FILTER_ERROR), "Azure OpenAI")
+    assert "http" not in str(filtered).lower()
+    assert "content_filter_result" not in str(filtered)
+
+
+@pytest.mark.parametrize("message", [
+    "Connection reset by peer",
+    "max_completion_tokens is not supported",
+    "401 Unauthorized",
+    "The deployment gpt-5-mini was not found",
+])
+def test_ordinary_failures_are_not_mistaken_for_content_filtering(message):
+    """Misclassifying a transport error as a refusal would hide a real outage."""
+    from app.llm import _as_content_filter
+
+    assert _as_content_filter(Exception(message), "azure") is None
+
+
+def test_a_safe_category_is_not_reported_as_flagged():
+    """Only categories with `filtered: true` are named — the rest are noise."""
+    from app.llm import _content_filter_categories
+
+    categories = _content_filter_categories(REAL_AZURE_FILTER_ERROR)
+    assert "hate" not in categories and "self_harm" not in categories

@@ -15,7 +15,7 @@ from .agents.persona import PersonaNotFound, available_names, load_persona, list
 from .config import settings
 from .embeddings import get_embedder
 from .guardrails.policy import disabled_rules
-from .llm import get_llm
+from .llm import ContentFiltered, get_llm
 from .schemas import (
     AgentInfo, AgentListResponse, AskRequest, AskResponse, AzureDeployment, AzureDeployments,
     AzureStatus, ChunkInfo, ChunkRequest, ChunkResponse, CollectionInfo, FoundryAvailability,
@@ -462,6 +462,14 @@ def ask(req: AskRequest) -> AskResponse:
             reply = local_agent.run(persona, question, chunks, temperature=req.temperature)
     except foundry_agent.FoundryUnavailable as e:
         raise HTTPException(status_code=503, detail=str(e))
+    except ContentFiltered as e:
+        # The provider's own safety system refused. That is a refusal, not a
+        # fault: answering with a 502 and the raw SDK message — which carries a
+        # support URL and a JSON blob — reads as a broken application instead of
+        # a platform doing its job, and it hides the more interesting fact that
+        # two independent layers just declined the same request.
+        return _provider_filtered(req, persona, hosted_only, e, report,
+                                  _report(guard_on, guard_mode, stages, None))
     except Exception as e:
         raise HTTPException(status_code=502,
                             detail=f"Agent run failed (mode={mode}, provider={settings.llm_provider}): {e}")
@@ -568,6 +576,47 @@ def _guardrail_refusal(req: AskRequest, result, stages: list, mode: str,
                         description=description, mode="none"),
         system_prompt="(not sent)",
         prompt_sent="(not sent — the request was refused before generation)",
+        retrieved=[],
+        usage=Usage(prompt_tokens=0, completion_tokens=0),
+        retrieval=report,
+    )
+
+
+def _provider_filtered(req: AskRequest, persona, hosted_only: dict | None,
+                       error: ContentFiltered, report: RetrievalReport | None,
+                       guard_report: GuardrailReport | None) -> AskResponse:
+    """The response when the model provider's own content filter refuses.
+
+    Shaped like the other refusals in this file rather than like an error, because
+    that is what it is. It also says something the local guardrails cannot: the
+    request got as far as the platform, which means it was paid for in latency and
+    reached a third party. That is precisely the cost the input checkpoint exists
+    to avoid, and seeing both in one demo is the argument for having both.
+    """
+    categories = ", ".join(error.categories) if error.categories else "content policy"
+    name = getattr(persona, "display_name", None) or (hosted_only or {}).get("name", "Libra Assist")
+    guarded = guard_report is not None and guard_report.enabled
+    return AskResponse(
+        answer=(
+            f"{error.provider} refused this prompt through its own content filter "
+            f"({categories}), so no answer was generated. "
+            + ("This request reached the platform because this app's guardrails were "
+               "turned off for it — with them on it would have been stopped here, "
+               "before leaving the process and before any call was made."
+               if not guarded else
+               "This app's guardrails passed it and the platform's did not, which is "
+               "what defence in depth looks like when the outer layer is the one that "
+               "catches something.")
+        ),
+        augmented=req.use_rag,
+        guardrails=guard_report,
+        provider=settings.llm_provider,
+        model="(no completion — refused by the provider's content filter)",
+        agent=AgentInfo(name=getattr(persona, "name", "provider"), display_name=name,
+                        description=f"Refused by {error.provider}: {categories}.",
+                        mode="none"),
+        system_prompt="(sent, but no completion was returned)",
+        prompt_sent="(sent, but no completion was returned)",
         retrieved=[],
         usage=Usage(prompt_tokens=0, completion_tokens=0),
         retrieval=report,

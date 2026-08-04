@@ -421,7 +421,7 @@ earlier.
 uv run --with pytest pytest
 ```
 
-223 tests, and they need **no Qdrant, no Azure credential and no network** — which is
+230 tests, and they need **no Qdrant, no Azure credential and no network** — which is
 what lets them run on every push (see `.github/workflows/ci.yml`). They cover chunking
 and its structure handling, chunk-id derivation, payload discipline, filter
 construction, rank fusion, the diversity cap, date filtering, the fetch guard, the
