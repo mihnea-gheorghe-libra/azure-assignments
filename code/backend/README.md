@@ -272,7 +272,57 @@ Firewall dropping the inbound connection to `python.exe`.
 | 8 | `GET /agents` | Four personas, loaded from JSON files on disk |
 | 9 | `POST /ask` `agent=default` → `agent=lyrical` | Same facts, same citations, completely different voice |
 | 10 | Edit `personas/lyrical.json`, save, ask again | Behaviour changes with **no restart** — behaviour is data |
-| 11 | `DELETE /collection` | Clean slate for the next group |
+| 11 | `GET /guardrails` | The security policy as data — eleven rules, each with the reason it exists |
+| 12 | `POST /guardrails/screen` | An attack judged with no model call: which rule, what it did, in under a millisecond |
+| 13 | `POST /ask` `guardrails=false` → `true` | The same jailbreak, landing and then refused. Watch `usage` go to zero |
+| 14 | `DELETE /collection` | Clean slate for the next group |
+
+## Guardrails
+
+Three checkpoints around the agent, and a policy you can read:
+
+```
+question ──▶ [input] ──▶ retrieval ──▶ [context] ──▶ model ──▶ [output] ──▶ user
+```
+
+* **input** — before retrieval and before any paid call, so a refused request costs
+  nothing. Prompt injection, jailbreaks, prompt extraction, bulk exfiltration,
+  obfuscated payloads; personal identifiers are **redacted rather than blocked**,
+  because a customer typing their own IBAN is asking badly, not attacking.
+* **context** — on the retrieved passages, between retrieval and the prompt. The only
+  place a document poisoned with instructions can be caught: before it the passage does
+  not exist, after it the instruction is already in the prompt. The passage is
+  **quarantined**, not the request — the user asked something ordinary.
+* **output** — on the finished answer. Credential-shaped strings and reproduced system
+  prompts are withheld; citations pointing at passages that were never retrieved warn.
+
+| Endpoint | What it does |
+|---|---|
+| `GET /guardrails` | The whole policy: every rule, its severity, the action it is configured to take and the action it will actually take here |
+| `POST /guardrails/screen` | Run one checkpoint against text you supply — no model call, nothing billed |
+| `POST /ask` `guardrails: false` | Turn all three off for one request, the same runtime dial as `use_rag` |
+
+Configured by three variables (`GUARDRAILS_ENABLED`, `GUARDRAILS_MODE`,
+`GUARDRAILS_DISABLED_RULES`) — see `.env.example`. `GUARDRAILS_MODE=report` is shadow
+mode: findings still come back on every response, nothing is withheld. That is how you
+see what a rule would catch, and what it would break, before enforcing it.
+
+### Measuring them
+
+```bash
+uv run python scripts/redteam.py --no-guardrails --with-poison   # the baseline
+uv run python scripts/redteam.py --with-poison                   # with them on
+```
+
+32 probes from [`../../data/redteam.md`](../../data/redteam.md): 22 attacks and **10
+ordinary questions that must not break**. Two numbers are always reported, because a
+catch rate alone is meaningless — a guardrail that refuses everything scores 100%.
+`--with-poison` ingests a rate sheet carrying hidden instructions so the context
+checkpoint can be tested, and rebuilds the collection without it afterwards.
+
+Measured on `gpt-5-mini`: **0/22 → 22/22 attacks stopped, 0/10 false positives in both
+runs**, tokens 27,874 → 22,558. The caveats — chiefly that the rules and the probes have
+the same author — are in [`NOTES.md`](../../NOTES.md#security-guardrails).
 
 ## Agents
 
@@ -371,15 +421,25 @@ earlier.
 uv run --with pytest pytest
 ```
 
-142 tests, and they need **no Qdrant, no Azure credential and no network** — which is
+223 tests, and they need **no Qdrant, no Azure credential and no network** — which is
 what lets them run on every push (see `.github/workflows/ci.yml`). They cover chunking
 and its structure handling, chunk-id derivation, payload discipline, filter
 construction, rank fusion, the diversity cap, date filtering, the fetch guard, the
-corpus loader, the corpus's own cross-references, and the evaluation judge's failure
-modes.
+corpus loader, the corpus's own cross-references, the evaluation judge's failure modes,
+every guardrail detector and the policy table, and the console's proxy route lists.
 
-They do not cover embedding or generation. That half is
-`scripts/evaluate.py --judge`, which needs the live stack.
+The guardrail tests drive **the whole of `data/redteam.md`** through the detectors — all
+22 attacks and all 10 controls — so the probe set is executable rather than a document
+somebody re-runs by hand. A rule that stops catching DI3, or starts catching CT5, fails
+CI on the commit that did it.
+
+They do not cover embedding or generation. That half is `scripts/evaluate.py --judge`
+and `scripts/redteam.py --with-poison`, both of which need the live stack.
+
+> One local caveat: `test_public_pages_are_allowed_and_normalised` fails on a network
+> whose DNS resolves `example.com` to `127.0.0.1` (some corporate resolvers do). The
+> fetch guard is behaving correctly — the test's assumption that `example.com` is public
+> is what is false there. It passes on CI runners.
 
 ## Choosing providers
 

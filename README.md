@@ -32,10 +32,32 @@ ai-acad-foundry-2026/
 │   └── assignments/                        ← homework briefs (aNN.md)
 │       └── a1.md                           ← Assignment 1 · run backend, build admin UI
 ├── code/                                   ← demo code shown live
-│   └── backend/                            ← RAG Teaching API (FastAPI + Qdrant, uv, docker compose;
-│                                              see its README for run & credentials guides)
+│   ├── backend/                            ← RAG Teaching API (FastAPI + Qdrant, uv, docker compose;
+│   │                                          see its README for run & credentials guides)
+│   └── frontend/                           ← the console: a React GUI over the same API
+├── data/                                   ← the final-project corpus and its measurements
+│   ├── 01..16-*.md                         ← 16 documents on retail deposits and savings
+│   ├── questions.md                        ← the golden set: 15 questions with known answers
+│   ├── redteam.md                          ← the security probe set: 22 attacks + 10 controls
+│   └── redteam/                            ← the poisoned-document fixture (never ingested)
+├── NOTES.md                                ← what was built and what it measures — read this for the project
 └── _raw_inputs/   (git-ignored)            ← private source material (WhatsApp, spreadsheet, logs)
 ```
+
+## The final project, in three commands
+
+Full instructions in [`code/backend/README.md`](code/backend/README.md); the short version,
+with the backend running and the corpus loaded:
+
+```bash
+cd code/backend
+uv run python scripts/evaluate.py --judge                       # the 15 golden questions
+uv run python scripts/redteam.py --with-poison                  # the 32 security probes
+uv run --with pytest pytest                                     # 223 tests, no stack needed
+```
+
+Both measured runs, and the honest account of what the numbers do and do not prove, are
+in [`NOTES.md`](NOTES.md).
 
 ## Conventions
 
