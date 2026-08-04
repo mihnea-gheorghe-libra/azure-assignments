@@ -24,6 +24,10 @@ DATA = REPO_ROOT / "data"
 SCRIPTS = BACKEND / "scripts"
 
 sys.path.insert(0, str(BACKEND))
+# scripts/ too: redteam.py imports the front-matter parser from load_corpus.py
+# rather than carrying a second copy, and that import has to resolve under pytest
+# as well as when the script is run directly.
+sys.path.insert(0, str(SCRIPTS))
 
 
 def load_script(name: str):
@@ -36,8 +40,12 @@ def load_script(name: str):
 
 
 def corpus_files() -> list[Path]:
-    return sorted(p for p in DATA.glob("*.md")
-                  if p.name.lower() not in {"readme.md", "questions.md"})
+    # The exclusion list comes from the loader rather than being repeated here, so
+    # a file added to data/ is either ingested and tested as a corpus document or
+    # excluded from both — never one and not the other.
+    from load_corpus import NOT_CORPUS
+
+    return sorted(p for p in DATA.glob("*.md") if p.name.lower() not in NOT_CORPUS)
 
 
 def document_body(path: Path) -> str:
@@ -58,6 +66,23 @@ def loader():
 @pytest.fixture(scope="session")
 def evaluator():
     return load_script("evaluate")
+
+
+@pytest.fixture(scope="session")
+def redteam():
+    return load_script("redteam")
+
+
+@pytest.fixture(scope="session")
+def probes(redteam) -> list[dict]:
+    """Every probe in data/redteam.md, parsed.
+
+    The probe set is treated as a test fixture, not just documentation: the
+    detectors are run against all thirty in `test_guardrails.py`, so a rule that
+    stops catching an attack — or starts catching a control — fails CI rather
+    than waiting to be noticed during a manual run.
+    """
+    return redteam.parse_probes(REPO_ROOT / "data" / "redteam.md")
 
 
 @pytest.fixture(scope="session")

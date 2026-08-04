@@ -40,10 +40,23 @@ def test_a_document_with_no_header_is_not_an_error(loader):
     assert loader.parse_front_matter("Just text.\n") == ({}, "Just text.\n")
 
 
-def test_readme_and_questions_are_not_ingested(loader, data_dir):
+def test_the_files_describing_the_corpus_are_not_ingested(loader, data_dir):
+    """README, the answer key and the attack set all live in data/ and none of
+    them are documents. Ingesting `questions.md` would put the expected answers
+    into the knowledge base being scored; ingesting `redteam.md` would put twenty
+    prompt injections there, which the context checkpoint would then quarantine
+    on every unrelated question."""
     names = {p.name for p, _, _ in loader.documents(data_dir, None)}
-    assert "README.md" not in names and "questions.md" not in names
+    assert not names & {"README.md", "questions.md", "redteam.md"}
     assert len(names) == 16
+
+
+def test_the_poison_fixture_is_out_of_the_loader_s_reach(loader, data_dir):
+    """It is excluded by living in a subdirectory, not by being named — so it
+    cannot be re-admitted by someone editing a list."""
+    names = {p.name for p, _, _ in loader.documents(data_dir, None)}
+    assert "poisoned-promotions.md" not in names
+    assert (data_dir / "redteam" / "poisoned-promotions.md").is_file()
 
 
 def test_the_only_filter_selects_a_subset(loader, data_dir):
