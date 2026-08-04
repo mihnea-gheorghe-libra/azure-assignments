@@ -5,7 +5,7 @@ name: CI
 # corpus itself. That is what makes running them on every push worthwhile.
 on:
   push:
-    branches: [main, project]
+    branches: [main, project, final, mihnea]
   pull_request:
   workflow_dispatch:
 
@@ -45,6 +45,12 @@ jobs:
       - name: Run tests
         run: uv run --with pytest pytest
 
+      # The red-team probe set is exercised against the detectors by the suite
+      # above, which needs no stack. The full end-to-end run — retrieval, the
+      # poisoned document, the model — needs Qdrant and a credential, so it stays
+      # a manual step and its numbers live in NOTES.md:
+      #   uv run python scripts/redteam.py --with-poison
+
   frontend:
     name: Frontend build
     runs-on: ubuntu-latest
@@ -72,13 +78,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: .env must never be tracked
+      # Checking `code/backend/.env` by name was not enough: a working copy kept
+      # beside it under any other suffix — .env.local, .env.prod, .env.<name> —
+      # passed this job while holding a live Azure key. Every .env* is checked
+      # now, and the two that are meant to be committed are named explicitly.
+      - name: No .env file may be tracked except the redacted templates
         run: |
-          if git ls-files --error-unmatch code/backend/.env >/dev/null 2>&1; then
-            echo "::error::code/backend/.env is tracked — it holds the Foundry key."
+          tracked=$(git ls-files -- '*.env' '.env*' '**/.env*' \
+                    | grep -Ev '(^|/)\.env\.(example|redacted)$' || true)
+          if [ -n "$tracked" ]; then
+            echo "::error::these .env files are tracked and may hold live credentials:"
+            echo "$tracked"
             exit 1
           fi
-          echo "OK: .env is not tracked."
+          echo "OK: no .env file is tracked apart from the redacted templates."
 
       - name: No obvious key material in tracked files
         run: |

@@ -38,6 +38,14 @@ resources/heartbeat-app/heartbeat-log.jsonl
 resources/heartbeat-app/server.out
 
 # --- Secrets / local config (never commit Azure keys or endpoints) ---
+# `.env` alone was not enough: a working copy kept beside it under any other
+# suffix — .env.mihnea, .env.local, .env.prod — was tracked, and one `git add -A`
+# would have put a live Azure key in the history. Everything that starts with
+# `.env` is ignored, and the two files that are *meant* to be committed are
+# re-admitted below. Deny by default, allow by name.
+.env*
+!.env.example
+!.env.redacted
 *.local
 secrets.*
 .azure/
