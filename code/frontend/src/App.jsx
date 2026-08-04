@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
 import Agents from './views/Agents'
 import Chat from './views/Chat'
+import Governance from './views/Governance'
 import Knowledge from './views/Knowledge'
 import Search from './views/Search'
 import Status from './views/Status'
@@ -11,6 +12,7 @@ const VIEWS = [
   { id: 'chat', label: 'Chat', group: 'Assistant' },
   { id: 'knowledge', label: 'Knowledge', group: 'Pipeline' },
   { id: 'search', label: 'Retrieval', group: 'Pipeline' },
+  { id: 'governance', label: 'Governance', group: 'Pipeline' },
   { id: 'agents', label: 'Agents', group: 'Platform' },
   { id: 'tools', label: 'Tools', group: 'Platform' },
   { id: 'status', label: 'Status', group: 'Platform' },
@@ -72,6 +74,24 @@ export default function App() {
               </span>
             </div>
           )}
+          {/* Security posture, beside the identity badge: both answer "what is
+              actually switched on here", which is the first thing to check when
+              an answer looks wrong. */}
+          {health?.guardrails && (
+            <div style={{ marginBottom: '.5rem' }} title={
+              !health.guardrails.enabled
+                ? 'GUARDRAILS_ENABLED=false — no request is screened at any checkpoint'
+                : health.guardrails.mode === 'report'
+                  ? 'Shadow mode: rules observe and report but never block'
+                  : `${health.guardrails.rules} rules enforcing across three checkpoints`}>
+              <span className={`badge ${!health.guardrails.enabled ? 'crimson'
+                : health.guardrails.mode === 'report' ? 'gold' : ''}`}>
+                {!health.guardrails.enabled ? 'guardrails off'
+                  : health.guardrails.mode === 'report' ? 'guardrails: report'
+                  : `guardrails · ${health.guardrails.rules}`}
+              </span>
+            </div>
+          )}
           <button className="btn btn-outline btn-sm" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
             ◐ {theme === 'dark' ? 'light' : 'dark'}
           </button>
@@ -82,6 +102,7 @@ export default function App() {
         {view === 'chat' && <Chat agents={agents} hostedOnly={hostedOnly} foundry={foundry} />}
         {view === 'knowledge' && <Knowledge />}
         {view === 'search' && <Search />}
+        {view === 'governance' && <Governance />}
         {view === 'agents' && <Agents agents={agents} hostedOnly={hostedOnly} foundry={foundry}
                                       reload={loadAgents} azure={azure} />}
         {view === 'tools' && <Tools />}

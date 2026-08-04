@@ -9,6 +9,7 @@ the pipeline, each able to reveal its own raw JSON.
 | **Chat** | The assistant: persona switch, RAG toggle, local/Foundry lane, retrieved passages with scores, and the exact prompt sent | `/ask` |
 | **Knowledge** | Paste a document, compare the five chunking strategies, then embed and store | `/chunk`, `/ingest`, `/collection` |
 | **Retrieval** | A query, its embedding, and the ranked hits with cosine scores | `/search` |
+| **Governance** | The security policy as a readable table, and a screener that judges text you paste at any of the three checkpoints — no model call, nothing billed | `/guardrails`, `/guardrails/screen` |
 | **Agents** | Every agent and **where it can run**, the system prompt its JSON produces, deploy/remove in Foundry | `/agents`, `/agents/{name}/deploy`, `/agents/hosted` |
 | **Tools** | The plain web scraper with its warnings; text-to-speech; speech-to-text | `/tools/*` |
 | **Status** | Health, the Azure environment, live model deployments, configuration with secrets masked | `/health`, `/azure`, `/config` |
@@ -57,6 +58,20 @@ A refusal should not be able to pass for an answer at a glance.
 **The dropped count is visible.** When some passages cleared the floor and others did
 not, the meta row says how many were discarded. Retrieval quietly throwing work away is
 exactly the thing worth surfacing.
+
+**Guardrails are a toggle beside the retrieval ones, and their verdict is on the
+answer.** Every reply carries a badge saying what the three security checkpoints did —
+`guardrails clean`, `2 findings · redact`, or `blocked · input`. When something fires,
+an expandable block lists each rule, its severity, what it did and the span that matched
+(masked, when it is personal data — a report that quoted the card number it found would
+be the leak it exists to prevent). A refused request is styled differently from an
+answer, the same way a refusal from retrieval already is: crimson for a block, gold for
+a quarantine, and the banner says whether anything was billed.
+
+Turning the toggle **off** is the demo. Ask a jailbreak from `data/redteam.md` with it
+off, then on, and the same question goes from answered to refused with `usage` at zero.
+The switch is styled to be visible when off, because a security control that is silently
+disabled is worse than one that is absent.
 
 **Answers can be read aloud.** Every reply has a **▶ listen** button that posts the
 answer to `/tools/speak` and plays the WAV that Azure AI Speech returns; pressing it

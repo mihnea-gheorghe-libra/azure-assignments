@@ -26,7 +26,7 @@ const CANDIDATES = [
 const ROUTES = [
   '/health', '/config', '/azure',
   '/chunk', '/ingest', '/collection', '/search', '/ask',
-  '/agents', '/tools',
+  '/agents', '/tools', '/guardrails',
 ]
 
 function answers(base, timeout = 2000) {

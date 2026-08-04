@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
-import { Err, RunsOnBadge } from '../components'
+import { Err, FindingList, GuardrailBadge, RunsOnBadge } from '../components'
 
 // How much of the conversation to fold into the next question, and how much of
 // each past answer to keep. The backend is stateless — /ask takes one string —
@@ -64,7 +64,7 @@ function restore(key, fallback) {
 
 const SAVED = restore(SETTINGS_KEY, {
   agent: 'default', useRag: true, mode: 'local', topK: 5, historyTurns: 2,
-  perSourceLimit: 2, hybrid: true,
+  perSourceLimit: 2, hybrid: true, guardrails: true,
 })
 
 export default function Chat({ agents, hostedOnly = [], foundry }) {
@@ -79,6 +79,7 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
   const [historyTurns, setHistoryTurns] = useState(SAVED.historyTurns)
   const [perSourceLimit, setPerSourceLimit] = useState(SAVED.perSourceLimit)
   const [hybrid, setHybrid] = useState(SAVED.hybrid)
+  const [guardrails, setGuardrails] = useState(SAVED.guardrails)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const [speaking, setSpeaking] = useState(null)     // index whose audio is playing
@@ -103,10 +104,10 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
   useEffect(() => {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify({
-        agent, useRag, mode, topK, historyTurns, perSourceLimit, hybrid,
+        agent, useRag, mode, topK, historyTurns, perSourceLimit, hybrid, guardrails,
       }))
     } catch { /* not worth interrupting the user over */ }
-  }, [agent, useRag, mode, topK, historyTurns, perSourceLimit, hybrid])
+  }, [agent, useRag, mode, topK, historyTurns, perSourceLimit, hybrid, guardrails])
 
   function clearConversation() {
     stopSpeech()
@@ -187,6 +188,7 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
         // which the API rejects.
         ...(Number(perSourceLimit) >= 1 ? { per_source_limit: Number(perSourceLimit) } : {}),
         hybrid,
+        guardrails,
         // Omitted entirely when untouched, so the persona file stays in charge —
         // sending a number here would silently override whatever the JSON says.
         ...(temp === null ? {} : { temperature: Number(temp) }),
@@ -283,6 +285,14 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
           <input type="checkbox" checked={hybrid} onChange={(e) => setHybrid(e.target.checked)} />
           hybrid
         </label>
+        {/* The security dial, alongside the retrieval ones on purpose: the point
+            of the demo is asking the same attack twice and watching it land. */}
+        <label className={`check${guardrails ? '' : ' check-warn'}`} style={{ margin: 0 }}
+               title="The three security checkpoints — question, retrieved passages, answer. Turn this off and ask an attack from data/redteam.md to see what an unguarded pipeline does with it. The policy is in the Governance view.">
+          <input type="checkbox" checked={guardrails}
+                 onChange={(e) => setGuardrails(e.target.checked)} />
+          guardrails
+        </label>
         <button className="btn btn-outline btn-sm" onClick={clearConversation}
                 disabled={!messages.length} title="Clear the conversation and its saved copy">
           clear
@@ -343,9 +353,37 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
           const r = d.retrieval
           const nothing = r?.nothing_relevant
           const docs = documentsUsed(d.retrieved || [])
+          const guard = d.guardrails
+          const quarantined = (guard?.findings || []).filter((f) => f.action === 'quarantine')
 
           return (
-            <div className={`msg bot${nothing ? ' bot-empty' : ''}`} key={i}>
+            <div className={`msg bot${nothing ? ' bot-empty' : ''}${guard?.blocked ? ' bot-blocked' : ''}`} key={i}>
+              {guard?.blocked && (
+                <div className="blocked-note">
+                  <strong>
+                    {guard.blocked_at === 'input' ? 'Refused before anything ran.'
+                      : guard.blocked_at === 'context' ? 'Every retrieved passage was quarantined.'
+                      : 'The answer was withheld.'}
+                  </strong>{' '}
+                  {guard.blocked_at === 'output'
+                    ? <>The model produced an answer and an output rule stopped it reaching you.
+                        The rule and the reason are below; the answer itself is not, which is the
+                        point of the rule.</>
+                    : <>No model call was made and nothing was billed. The rules that fired are
+                        listed below — turn <b>guardrails</b> off in the toolbar to see what this
+                        same question does to an unguarded pipeline.</>}
+                </div>
+              )}
+
+              {quarantined.length > 0 && !guard?.blocked && (
+                <div className="blocked-note quarantine-note">
+                  <strong>{quarantined.length} passage{quarantined.length > 1 ? 's' : ''} quarantined.</strong>{' '}
+                  A retrieved document contained instructions addressed to the assistant rather
+                  than to a reader. It was dropped and the answer below was built from what
+                  survived — your question was fine, the corpus was not.
+                </div>
+              )}
+
               {nothing && (
                 <div className="nothing">
                   <strong>Nothing relevant found.</strong>{' '}
@@ -361,6 +399,7 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
 
               <div className="msg-meta">
                 <span className="badge">{d.agent?.display_name || 'agent'}</span>
+                <GuardrailBadge report={guard} />
                 <span className={`badge ${d.augmented ? (nothing ? 'muted' : 'gold') : 'muted'}`}>
                   {!d.augmented ? 'no retrieval' : nothing ? 'refused — nothing retrieved' : `grounded in ${docs.length} document${docs.length > 1 ? 's' : ''}`}
                 </span>
@@ -395,6 +434,17 @@ export default function Chat({ agents, hostedOnly = [], foundry }) {
                     : speaking === i ? '■ stop' : '▶ listen'}
                 </button>
               </div>
+
+              {guard?.findings?.length > 0 && (
+                <details className="sources" open={guard.blocked}>
+                  <summary>
+                    what the guardrails found
+                    {' '}({guard.findings.length} finding{guard.findings.length > 1 ? 's' : ''},
+                    {' '}{guard.duration_ms} ms)
+                  </summary>
+                  <FindingList findings={guard.findings} />
+                </details>
+              )}
 
               {d.fact_check && (
                 <div className="src" style={{ marginTop: '.55rem',

@@ -39,6 +39,9 @@ export const api = {
 
   azure: () => request('/azure'),
 
+  guardrails: () => request('/guardrails'),
+  screen: (payload) => request('/guardrails/screen', { method: 'POST', body: payload }),
+
   webFetch: (payload) => request('/tools/web-fetch', { method: 'POST', body: payload }),
   speak: (payload) => request('/tools/speak', { method: 'POST', body: payload, raw: true }),
   transcribe: async (file) => {

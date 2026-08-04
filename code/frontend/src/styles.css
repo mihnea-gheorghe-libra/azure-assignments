@@ -130,6 +130,34 @@ details.sources summary { cursor: pointer; color: var(--accent); }
 .hist-tag { display: inline-block; margin-left: .5rem; font-size: .66rem; font-weight: 700;
             text-transform: uppercase; letter-spacing: .05em; opacity: .65; vertical-align: middle; }
 
+/* --- guardrails ------------------------------------------------------------
+   A refused request must not look like an answer. Crimson for a block, gold for
+   a quarantine — the same distinction the policy draws: one means "we would not
+   run this", the other means "we ran it on less than we retrieved". */
+.msg.bot-blocked { border-color: var(--c-crimson); background: rgba(199,58,82,.07); }
+.blocked-note { font-size: .84rem; line-height: 1.5; margin-bottom: .6rem; padding-bottom: .55rem;
+                border-bottom: 1px dashed var(--border-strong); color: var(--text-muted); }
+.blocked-note strong { color: var(--c-crimson); }
+:root[data-theme='dark'] .blocked-note strong { color: #ff8497; }
+.quarantine-note strong { color: var(--c-gold); }
+
+.finding { border-left: 2px solid var(--border-strong); padding: .45rem .7rem; margin-top: .5rem;
+           background: var(--surface-inset); border-radius: 0 var(--r-sm) var(--r-sm) 0; }
+.finding[data-severity='critical'], .finding[data-severity='high'] { border-left-color: var(--c-crimson); }
+.finding[data-severity='medium'] { border-left-color: var(--c-gold); }
+.finding-head { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; font-size: .84rem; }
+.finding-detail { font-size: .82rem; color: var(--text-muted); margin-top: .35rem; line-height: 1.45; }
+.finding-evidence { font-size: .76rem; margin-top: .3rem; }
+.finding-evidence code { font-family: var(--font-mono); background: var(--code-bg);
+                         padding: .1rem .35rem; border-radius: var(--r-sm); word-break: break-word; }
+
+/* The guardrail toggle, when it is off. A switched-off security control should
+   be visible without hovering it. */
+.check-warn { color: var(--c-gold); font-weight: 600; }
+
+.posture { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+.preset-row { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .7rem; }
+
 /* Read-aloud. Pushed to the right of the badge row so it reads as an action on
    the answer rather than another piece of metadata about it. */
 /* Labelled number inputs in the chat toolbar. The label is not decoration: an
