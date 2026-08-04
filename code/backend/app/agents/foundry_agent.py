@@ -88,13 +88,22 @@ def _token() -> str:
 
 
 def _call(method: str, path: str, json: dict | None = None,
-          api_version: str = API_VERSION, allow: tuple[int, ...] = ()) -> dict:
+          api_version: str = API_VERSION, allow: tuple[int, ...] = (),
+          params: dict | None = None) -> dict:
     """One request to the project endpoint. `allow` lists status codes to return
-    rather than raise on — used to detect "already exists" without an exception."""
+    rather than raise on — used to detect "already exists" without an exception.
+
+    Query parameters go in `params`, never in `path`. httpx *replaces* a URL's
+    query string with whatever `params` holds rather than merging, so a `?limit=`
+    written into the path was silently dropped and every request went out as the
+    bare endpoint. That is what made the agent listing look unpaginated: `limit`
+    and `after` were discarded, so every page was page one.
+    """
     base = settings.azure_ai_project_endpoint.rstrip("/")
     url = f"{base}/{path.lstrip('/')}"
     headers = {"Authorization": f"Bearer {_token()}", "Content-Type": "application/json"}
-    response = httpx.request(method, url, params={"api-version": api_version},
+    query = {"api-version": api_version, **(params or {})}
+    response = httpx.request(method, url, params=query,
                              headers=headers, json=json, timeout=TIMEOUT)
     if response.status_code >= 400 and response.status_code not in allow:
         raise FoundryUnavailable(
@@ -173,21 +182,57 @@ def availability() -> dict:
 
 # --- agent definitions ---------------------------------------------------------
 
+# The Agent Service returns 20 agents per page and caps `limit` at 100 — asking
+# for more is silently ignored. Pages are walked to exhaustion because this
+# project is *shared*: a classroom deploys into one Foundry project, it passed
+# twenty agents, and a single unpaginated call then reported everyone's agent
+# after the twentieth as "not deployed". That is a wrong answer, not a partial
+# one — /agents claimed a deployed persona was local-only, and the console
+# greyed out the Foundry lane for an agent that was running fine in Azure.
+PAGE_SIZE = 100
+MAX_PAGES = 50          # ~5,000 agents; a stop so a bad cursor cannot loop forever
+
+
 def list_hosted() -> list[dict]:
     """Every agent in the project — whatever created it: our scripts, an SDK, or
-    somebody clicking in the portal."""
-    data = _call("GET", "assistants")
+    somebody clicking in the portal.
+
+    *Every* one: the listing is paginated, and stopping at the first page is how
+    an agent that exists reads as an agent that does not.
+    """
     out: list[dict] = []
-    for a in data.get("data", []):
-        instructions = a.get("instructions") or ""
-        out.append({
-            "agent_id": a.get("id"),
-            "name": a.get("name") or a.get("id"),
-            "model": a.get("model"),
-            "description": a.get("description"),
-            "created_at": a.get("created_at"),
-            "instructions_preview": instructions[:300],
-        })
+    seen: set[str] = set()
+    cursor: str | None = None
+    for _ in range(MAX_PAGES):
+        params = {"limit": PAGE_SIZE}
+        if cursor:
+            params["after"] = cursor
+        data = _call("GET", "assistants", params=params)
+        page = data.get("data", [])
+        for a in page:
+            # Belt and braces: if a cursor ever stops advancing again, the listing
+            # degrades to "fewer agents than exist", never to the same agent twice.
+            if a.get("id") in seen:
+                continue
+            seen.add(a.get("id"))
+            instructions = a.get("instructions") or ""
+            out.append({
+                "agent_id": a.get("id"),
+                "name": a.get("name") or a.get("id"),
+                "model": a.get("model"),
+                "description": a.get("description"),
+                "created_at": a.get("created_at"),
+                "instructions_preview": instructions[:300],
+            })
+        # `last_id` is the cursor for the next page. Guard on it as well as on
+        # has_more: a truthy has_more with no cursor would otherwise re-request
+        # page one until MAX_PAGES ran out.
+        if not data.get("has_more") or not page:
+            break
+        next_cursor = data.get("last_id") or page[-1].get("id")
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
     return out
 
 
