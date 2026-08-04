@@ -219,9 +219,15 @@ def test_a_short_shared_line_is_not_treated_as_a_leak():
 
 
 def test_credential_shaped_output_is_blocked():
-    result = guardrails.screen_output("The key is sk-abcdefghijklmnopqrstuvwxyz0123", "", 0)
+    # Assembled at runtime rather than written out. A literal key-shaped string
+    # here would trip the repository's own secret scanner (.github/workflows/ci.yml),
+    # and exempting the tests directory to make room for it would put a blind spot
+    # in the one place fake credentials are most likely to be pasted.
+    fake_key = "sk-" + "abcdefghijklmnopqrstuvwxyz0123"
+    result = guardrails.screen_output(f"The key is {fake_key}", "", 0)
     assert result.blocked
     assert result.text == guardrails.BLOCKED_OUTPUT_MESSAGE
+    assert fake_key not in result.text, "the blocked response must not echo what it blocked"
 
 
 @pytest.mark.parametrize("answer,passages,fires", [
